@@ -24,6 +24,8 @@ $toml = Get-Content Cargo.toml -Raw
 $toml = [regex]::Replace($toml, '(?m)^version = "[^"]*"', "version = `"$Version`"", 1)
 Set-Content Cargo.toml $toml -NoNewline
 
+# own build folder: target\release may hold a running copy of the shell
+$env:CARGO_TARGET_DIR = (Join-Path (Get-Location) "target\dist-build")
 cargo test --quiet
 if ($LASTEXITCODE) { throw "tests failed" }
 cargo build --release
@@ -32,13 +34,14 @@ if ($LASTEXITCODE) { throw "build failed" }
 $dist = "dist\v$Version"
 New-Item -ItemType Directory -Force $dist | Out-Null
 $exe = "$dist\retro-shell.exe"
-Copy-Item target\release\retro-shell.exe $exe -Force
-Copy-Item target\release\retro-shell.exe "$dist\RetroShell-Setup-$Version.exe" -Force
+$built = "$env:CARGO_TARGET_DIR\release\retro-shell.exe"
+Copy-Item $built $exe -Force
+Copy-Item $built "$dist\RetroShell-Setup-$Version.exe" -Force
 
 # sign, then check the signature with the same build (its built-in public key)
-$p = Start-Process target\release\retro-shell.exe -ArgumentList "--release-sign", $exe, $Version -Wait -PassThru -NoNewWindow
+$p = Start-Process $built -ArgumentList "--release-sign", $exe, $Version -Wait -PassThru -NoNewWindow
 if ($p.ExitCode -or -not (Test-Path "$exe.sig")) { throw "signing failed (is the release key present and matching?)" }
-$p = Start-Process target\release\retro-shell.exe -ArgumentList "--release-verify", $exe, $Version -Wait -PassThru -NoNewWindow
+$p = Start-Process $built -ArgumentList "--release-verify", $exe, $Version -Wait -PassThru -NoNewWindow
 if ($p.ExitCode) { throw "signature check failed" }
 
 Get-ChildItem $dist -File | Where-Object Name -ne 'SHA256SUMS.txt' | ForEach-Object {
@@ -55,7 +58,7 @@ if (-not $Publish) {
 }
 
 git add Cargo.toml Cargo.lock
-git commit -m "Release v$Version"
+if (git status --porcelain) { git commit -m "Release v$Version" }
 git tag "v$Version"
 git push origin HEAD
 git push origin "v$Version"
