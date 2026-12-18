@@ -237,6 +237,26 @@ pub fn ensure_first() -> bool {
     false
 }
 
+/// Run `f` with Explorer's tray ahead of our host, so SHAppBarMessage calls
+/// made by Retro Shell itself go straight to Explorer. Routed through our own
+/// host (same thread, nested) Explorer accepts them but never reserves the
+/// space; other apps' appbar messages forward fine and keep going through us.
+pub fn explorer_first<R>(f: impl FnOnce() -> R) -> R {
+    let ex = if running() { explorer_tray() } else { None };
+    let Some(ex) = ex else { return f() };
+    unsafe {
+        let _ = SetWindowPos(host(), Some(ex), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok() != Some(ex) {
+            safety::log("tray: could not put Explorer's tray first for an appbar call");
+        }
+    }
+    let r = f();
+    unsafe {
+        let _ = SetWindowPos(host(), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    r
+}
+
 /// Drop icons whose owner window is gone. Returns true if anything changed.
 pub fn prune() -> bool {
     ICONS.with(|i| {

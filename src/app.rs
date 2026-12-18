@@ -336,7 +336,7 @@ fn appbar_new(h: HWND) {
             uCallbackMessage: WM_APPBAR,
             ..Default::default()
         };
-        let r = SHAppBarMessage(ABM_NEW, &mut abd);
+        let r = tray::explorer_first(|| SHAppBarMessage(ABM_NEW, &mut abd));
         safety::log(&format!("appbar: ABM_NEW {:x} -> {r}", h.0 as usize));
     }
 }
@@ -348,7 +348,7 @@ fn appbar_remove(h: HWND) {
             hWnd: h,
             ..Default::default()
         };
-        let r = SHAppBarMessage(ABM_REMOVE, &mut abd);
+        let r = tray::explorer_first(|| SHAppBarMessage(ABM_REMOVE, &mut abd));
         safety::log(&format!("appbar: ABM_REMOVE {:x} -> {r}", h.0 as usize));
     }
 }
@@ -369,14 +369,14 @@ fn appbar_place(h: HWND, edge: u32, px: i32, mon: RECT, force: bool) {
             _ => rc.left = rc.right - px,
         };
         fix(&mut abd.rc);
-        SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+        tray::explorer_first(|| SHAppBarMessage(ABM_QUERYPOS, &mut abd));
         fix(&mut abd.rc);
         let mut cur = RECT::default();
         let _ = GetWindowRect(h, &mut cur);
         if cur == abd.rc && !force {
             return; // already there: no SETPOS, so no notification ping-pong
         }
-        SHAppBarMessage(ABM_SETPOS, &mut abd);
+        tray::explorer_first(|| SHAppBarMessage(ABM_SETPOS, &mut abd));
         let rc = abd.rc;
         let _ = SetWindowPos(
             h,
