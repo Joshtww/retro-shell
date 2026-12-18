@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "retro-shell"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ed25519-dalek",
  "serde",
