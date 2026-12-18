@@ -224,12 +224,21 @@ pub fn spawn_watchdog() {
         (Ok(a), Ok(b)) => a.len() != b.len() || a.modified().ok() > b.modified().ok(),
         _ => true,
     };
-    if need_copy {
-        if std::fs::copy(&exe, &wd).is_err() {
-            log("watchdog copy failed; using main exe");
+    // After an update the previous watchdog may still be running from that
+    // file for a moment (it exits once its parent is gone): retry, and never
+    // fall back to a stale copy from another version.
+    let mut fresh = !need_copy;
+    for _ in 0..if need_copy { 20 } else { 0 } {
+        if std::fs::copy(&exe, &wd).is_ok() {
+            fresh = true;
+            break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    let target = if wd.exists() { wd } else { exe };
+    if !fresh {
+        log("watchdog copy failed; using main exe");
+    }
+    let target = if fresh { wd } else { exe };
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
