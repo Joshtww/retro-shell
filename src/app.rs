@@ -332,6 +332,36 @@ fn appbar_place(h: HWND, edge: u32, px: i32, mon: RECT, force: bool) {
     }
 }
 
+/// Put our desktop windows back right above Progman when they are not there.
+fn place_desktops(desktops: &[HWND]) {
+    for d in desktops {
+        unsafe {
+            if just_above_progman(*d) {
+                continue;
+            }
+            let _ = SetWindowPos(*d, Some(desktop_insert_after(*d)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Is Progman the next window below `d` (ignoring WorkerW and our desktops)?
+unsafe fn just_above_progman(d: HWND) -> bool {
+    let mut h = GetWindow(d, GW_HWNDNEXT).unwrap_or_default();
+    for _ in 0..16 {
+        if h.is_invalid() {
+            return false;
+        }
+        let mut cls = [0u16; 32];
+        let n = GetClassNameW(h, &mut cls);
+        match String::from_utf16_lossy(&cls[..n as usize]).as_str() {
+            "Progman" => return true,
+            "WorkerW" | "RetroShellDesktop" => h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default(),
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Our desktop window sits directly above Explorer's desktop (Progman).
 fn desktop_insert_after(me: HWND) -> HWND {
     unsafe {
@@ -1559,6 +1589,11 @@ impl App {
                     self.refresh_tasks();
                     // foreground changes are when Explorer tends to re-raise its taskbar
                     tray::ensure_first();
+                    if self.shell_on {
+                        // Show desktop (Win+D) raises Explorer's desktop above ours
+                        // (and drops it again on restore): stay right above it.
+                        place_desktops(&self.desktops);
+                    }
                     if let Some(c) = self.check_fullscreen() {
                         return (Some(LRESULT(0)), vec![c]);
                     }

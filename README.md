@@ -44,15 +44,19 @@ This produces `target\release\retro-shell.exe`, a single exe of about 600 KB. It
 ### Fullscreen apps
 
 - When a window covers a whole monitor (games, F11, fullscreen video), that monitor's bars hide. They come back as soon as it leaves fullscreen, closes, or another normal window is brought on top of it.
-- Detection is per monitor and our own. For each monitor, windows are checked from the top down: the first one that covers the monitor means fullscreen; a normal app window above it means not. Click-through overlays (Discord, GeForce) are ignored.
+- Detection is per monitor and our own. For each monitor, windows are checked from the top down: the first one that covers the monitor means fullscreen; a normal app window above it means not, and so does reaching a desktop window (nothing below it is visible). Click-through and non-activatable overlays (Discord, GeForce) are ignored.
 - It re-checks on focus changes, on window moves and resizes, and once a second.
+
+### Show desktop (Win+D)
+
+- Win+D, Explorer's Show desktop command and tools that send it to the taskbar all work. Our bars stay up and our desktop shows (Explorer raises its own desktop window; we move ours back above it on the next focus change). A second Win+D brings the windows back.
 
 ### Tray icons
 
 - Other apps' notification icons (Steam, Discord, Bluetooth...) show in the bar: Classic's blue tray, Calm's clock pill, Dusk's top bar. They appear on the primary monitor only.
 - Click, double-click, right-click (the app's own menu) and hover all reach the app the same way the Windows taskbar delivers them. Hovering shows the app's tooltip.
 - Icons that don't fit go behind a chevron (`^`). It opens a menu, and choosing an entry clicks that icon.
-- How it works: Retro Shell owns a hidden `Shell_TrayWnd` window placed ahead of Explorer's, so `Shell_NotifyIcon` reaches it first. Every message is forwarded unchanged to Explorer's real tray. Explorer therefore always has every icon, and when Retro Shell exits or crashes, apps carry on with Explorer's tray.
+- How it works: Retro Shell owns a hidden `Shell_TrayWnd` window placed ahead of Explorer's, so `Shell_NotifyIcon` reaches it first. Every message is forwarded unchanged to Explorer's real tray, as are taskbar commands (`WM_COMMAND`, e.g. Show desktop). Explorer therefore always has every icon, and when Retro Shell exits or crashes, apps carry on with Explorer's tray.
 - Windows' own system icons (volume, network, battery) are drawn by the Windows 11 taskbar itself, not by `Shell_NotifyIcon`, so they don't appear.
 
 ## Getting the taskbar back (safety)
@@ -98,6 +102,5 @@ If Explorer drops the space it reserves for our bars (seen now and then after Ct
 
 ## Known gaps (Stage 2)
 
-- **Show desktop (Win+D):** our bar can be briefly hidden during the minimize-all animation.
 - **Desktop:** icons can't be dragged or rearranged, there is no file context menu, and the desktop doesn't watch the folder (use Refresh).
 - **Launcher:** the pinned apps are a fixed default set and can't be edited yet.

@@ -298,6 +298,15 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         return LRESULT(if ok { res as isize } else { 1 });
     }
+    if msg == WM_COMMAND {
+        // Taskbar commands meant for Explorer's tray (Show desktop = 407,
+        // Minimize all = 419, Undo = 416...: Shell.Application.ToggleDesktop
+        // and tools send these to the first Shell_TrayWnd, which is us).
+        if let Some(ex) = explorer_tray() {
+            let _ = PostMessageW(Some(ex), msg, wp, lp);
+        }
+        return LRESULT(0);
+    }
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
