@@ -108,6 +108,7 @@ pub enum Kind {
     Launcher,
     Settings,
     Tip,
+    Calendar,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -147,6 +148,12 @@ pub enum Hit {
     TrayToggle,
     /// Overflow button of the task area on a monitor.
     TaskMore(usize),
+    /// The bar's clock (click: calendar).
+    Clock,
+    /// Calendar: previous / next month; back to today.
+    CalPrev,
+    CalNext,
+    CalToday,
 }
 
 /// Desktop icon grid of the primary monitor as last drawn (logical px).
@@ -201,6 +208,9 @@ impl Surf {
 }
 
 pub enum Cmd {
+    /// Show / hide the calendar for the bar on this monitor.
+    ToggleCalendar(usize),
+    HideCalendar,
     Launch(String, String),
     TaskClick(isize),
     TaskMenu(isize, i32, i32),
@@ -259,6 +269,12 @@ pub struct App {
     pub bars: Vec<(HWND, Role, usize)>,
     pub launcher: HWND,
     pub tip: HWND,
+    pub calendar: HWND,
+    pub cal_visible: bool,
+    cal_hidden_at: Instant,
+    cal_mon: usize,
+    /// Month the calendar shows (year, 1-12).
+    pub cal_month: (i32, u32),
     /// Lines of the tooltip currently shown.
     pub tip_lines: Vec<String>,
     /// Monitor the launcher opens on (the one whose Start was clicked).
@@ -542,6 +558,7 @@ pub fn run() -> i32 {
     register_class(w!("RetroShellBar"), true);
     register_class(w!("RetroShellLauncher"), false);
     register_class(w!("RetroShellTip"), false);
+    register_class(w!("RetroShellCalendar"), false);
     register_class(w!("RetroShellSettings"), false);
 
     let settings = Settings::load();
@@ -567,11 +584,19 @@ pub fn run() -> i32 {
         WS_POPUP,
         (0, 0, 10, 10),
     );
+    let calendar = create(
+        w!("RetroShellCalendar"),
+        w!("Retro Shell Calendar"),
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        WS_POPUP,
+        (0, 0, 100, 100),
+    );
+    round_corners(calendar);
     tasks::NOTIFY_HWND.store(key(ctrl), std::sync::atomic::Ordering::Relaxed);
     icons::NOTIFY.store(key(ctrl), std::sync::atomic::Ordering::Relaxed);
 
     let mut surfs = HashMap::new();
-    for (h, k) in [(ctrl, Kind::Controller), (launcher, Kind::Launcher), (tip, Kind::Tip)] {
+    for (h, k) in [(ctrl, Kind::Controller), (launcher, Kind::Launcher), (tip, Kind::Tip), (calendar, Kind::Calendar)] {
         surfs.insert(key(h), Surf::new(h, k, 0));
     }
 
@@ -588,6 +613,11 @@ pub fn run() -> i32 {
         launcher_mon: 0,
         tip,
         tip_lines: vec![],
+        calendar,
+        cal_visible: false,
+        cal_hidden_at: Instant::now(),
+        cal_mon: 0,
+        cal_month: (st.wYear as i32, st.wMonth as u32),
         settings_wnd: None,
         surfs,
         shell_on: false,
@@ -728,6 +758,35 @@ fn redraw_all() {
 fn run_cmd(c: Cmd) {
     match c {
         Cmd::RedrawAll => redraw_all(),
+        Cmd::ToggleCalendar(mon) => {
+            let Some((vis, recently, same)) =
+                with_app(|a| (a.cal_visible, a.cal_hidden_at.elapsed().as_millis() < 250, a.cal_mon == mon))
+            else {
+                return;
+            };
+            if vis && same {
+                run_cmd(Cmd::HideCalendar);
+            } else if vis || !(recently && same) {
+                // (just hidden by this very click taking focus away: leave it closed)
+                show_calendar(mon);
+            }
+        }
+        Cmd::HideCalendar => {
+            let h = with_app(|a| {
+                let was = a.cal_visible;
+                a.cal_visible = false;
+                if was {
+                    a.cal_hidden_at = Instant::now();
+                }
+                (a.calendar, was)
+            });
+            if let Some((h, true)) = h {
+                unsafe {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
+                redraw_bars();
+            }
+        }
         Cmd::Launch(target, name) => {
             run_cmd(Cmd::HideLauncher);
             let ok = programs::launch(&target);
@@ -1246,6 +1305,55 @@ fn show_launcher() {
     };
     unsafe {
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), rect.0, rect.1, rect.2, rect.3, SWP_SHOWWINDOW);
+        tasks::activate(key(h));
+        let _ = SetFocus(Some(h));
+        let _ = InvalidateRect(Some(h), None, false);
+    }
+    redraw_bars();
+}
+
+pub fn calendar_size(t: ThemeKind) -> (f32, f32) {
+    match t {
+        ThemeKind::Classic => (300.0, 372.0),
+        ThemeKind::Calm => (340.0, 420.0),
+        ThemeKind::Dusk => (330.0, 410.0),
+    }
+}
+
+/// Open the calendar next to the clock of the bar on monitor `mi`, on this month.
+fn show_calendar(mi: usize) {
+    run_cmd(Cmd::HideLauncher);
+    let Some((h, r)) = with_app(|a| {
+        let mi = mi.min(a.mons.len() - 1);
+        let st = unsafe { GetLocalTime() };
+        a.cal_month = (st.wYear as i32, st.wMonth as u32);
+        a.cal_visible = true;
+        a.cal_mon = mi;
+        let m = a.mons[mi];
+        let s = a.mon_scale(mi);
+        if let Some(sf) = a.surfs.get_mut(&key(a.calendar)) {
+            if sf.mon != mi {
+                sf.mon = mi;
+                sf.cv = None;
+                sf.hits.clear();
+            }
+        }
+        let (cw, ch) = calendar_size(a.settings.theme);
+        let (w, h) = ((cw * s).round() as i32, (ch * s).round() as i32);
+        let (sw, sh) = m.size();
+        let (ox, oy) = (m.rect.left, m.rect.top);
+        let px = |v: f32| (v * s).round() as i32;
+        let r = match a.settings.theme {
+            ThemeKind::Classic => (ox + sw - w - px(2.0), oy + sh - px(40.0) - h - px(2.0), w, h),
+            ThemeKind::Calm => (ox + sw - w - px(20.0), oy + sh - px(104.0) - h + px(8.0), w, h),
+            ThemeKind::Dusk => (ox + (sw - w) / 2, oy + px(36.0) + px(8.0), w, h),
+        };
+        (a.calendar, r)
+    }) else {
+        return;
+    };
+    unsafe {
+        let _ = SetWindowPos(h, Some(HWND_TOPMOST), r.0, r.1, r.2, r.3, SWP_SHOWWINDOW);
         tasks::activate(key(h));
         let _ = SetFocus(Some(h));
         let _ = InvalidateRect(Some(h), None, false);
@@ -1942,6 +2050,7 @@ impl App {
                 Kind::Launcher => self.draw_launcher(&mut dc),
                 Kind::Settings => self.draw_settings(&mut dc),
                 Kind::Tip => self.draw_tip(&mut dc),
+                Kind::Calendar => self.draw_cal_flyout(&mut dc),
                 Kind::Controller => {}
             }
             let hits = std::mem::take(&mut dc.hits);
@@ -2069,6 +2178,9 @@ impl App {
         if kind != Some(Kind::Launcher) && hit != Hit::Start {
             cmds.push(Cmd::HideLauncher);
         }
+        if kind != Some(Kind::Calendar) && hit != Hit::Clock {
+            cmds.push(Cmd::HideCalendar);
+        }
         if right {
             match hit {
                 Hit::Task(h) => cmds.push(Cmd::TaskMenu(h, sx, sy)),
@@ -2090,6 +2202,20 @@ impl App {
             Hit::Task(h) => cmds.push(Cmd::TaskClick(h)),
             Hit::Tray(id) => cmds.push(Cmd::TrayEvent(id, tray::Ev::LUp, sx, sy)),
             Hit::TrayMore => cmds.push(Cmd::TrayOverflow(sx, sy)),
+            Hit::Clock => {
+                let mon = self.surfs.get(&key(hwnd)).map_or(0, |s| s.mon);
+                cmds.push(Cmd::ToggleCalendar(mon));
+            }
+            Hit::CalPrev | Hit::CalNext => {
+                let d = if hit == Hit::CalPrev { -1 } else { 1 };
+                self.cal_month = crate::calendar::add_months(self.cal_month.0, self.cal_month.1, d);
+                cmds.push(Cmd::RedrawAll);
+            }
+            Hit::CalToday => {
+                let st = unsafe { GetLocalTime() };
+                self.cal_month = (st.wYear as i32, st.wMonth as u32);
+                cmds.push(Cmd::RedrawAll);
+            }
             Hit::TrayToggle => {
                 self.settings.tray_collapsed = !self.settings.tray_collapsed;
                 self.settings.save();
@@ -2350,6 +2476,11 @@ impl App {
                         && self.launcher_hidden_at.elapsed().as_secs() >= 4
                     {
                         panic!("--panic-test: deliberate panic inside the window procedure");
+                    }
+                    if self.cal_visible {
+                        unsafe {
+                            let _ = InvalidateRect(Some(self.calendar), None, false); // its clock shows seconds
+                        }
                     }
                     if st.wMinute != self.minute {
                         self.minute = st.wMinute;
@@ -2647,6 +2778,35 @@ impl App {
             }
             WM_KEYDOWN if kind == Kind::Launcher => (Some(LRESULT(0)), self.launcher_key(wp.0 as u16)),
             WM_CHAR if kind == Kind::Launcher => (Some(LRESULT(0)), self.launcher_char(wp.0 as u32)),
+            WM_ACTIVATE if kind == Kind::Calendar => {
+                if (wp.0 & 0xffff) as u32 == WA_INACTIVE && self.cal_visible {
+                    return (Some(LRESULT(0)), vec![Cmd::HideCalendar]);
+                }
+                (None, vec![])
+            }
+            WM_MOUSEWHEEL if kind == Kind::Calendar => {
+                let d = if hiword(wp.0 as isize) < 0 { 1 } else { -1 };
+                self.cal_month = crate::calendar::add_months(self.cal_month.0, self.cal_month.1, d);
+                (Some(LRESULT(0)), vec![Cmd::RedrawAll])
+            }
+            WM_KEYDOWN if kind == Kind::Calendar => {
+                let d = match wp.0 as u16 {
+                    0x1B => return (Some(LRESULT(0)), vec![Cmd::HideCalendar]), // Esc
+                    0x21 | 0x25 => -1,                                          // PgUp, Left
+                    0x22 | 0x27 => 1,                                           // PgDn, Right
+                    0x24 => {
+                        // Home: today
+                        let st = unsafe { GetLocalTime() };
+                        self.cal_month = (st.wYear as i32, st.wMonth as u32);
+                        return (Some(LRESULT(0)), vec![Cmd::RedrawAll]);
+                    }
+                    _ => 0,
+                };
+                if d != 0 {
+                    self.cal_month = crate::calendar::add_months(self.cal_month.0, self.cal_month.1, d);
+                }
+                (Some(LRESULT(0)), if d != 0 { vec![Cmd::RedrawAll] } else { vec![] })
+            }
             WM_ACTIVATE if kind == Kind::Launcher => {
                 if (wp.0 & 0xffff) as u32 == WA_INACTIVE && self.launcher_visible {
                     return (Some(LRESULT(0)), vec![Cmd::HideLauncher]);

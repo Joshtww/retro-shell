@@ -510,6 +510,117 @@ impl App {
         dc.cv.unclip();
     }
 
+    /// The clock's calendar flyout.
+    pub fn draw_cal_flyout(&self, dc: &mut Dc) {
+        use crate::calendar;
+        dc.ui();
+        let t = self.settings.theme;
+        let fam = font_family(t);
+        let (lw, lh) = dc.logical();
+        let accent = self.accent();
+        let st = now();
+        // (bg, ink, dim ink, header ink, hover, today ink, border)
+        let (bg, ink, dim, band_ink, hov, today_ink, border) = match t {
+            ThemeKind::Classic => (hex(0xffffff), hex(0x000000), hex(0xa0a0a0), hex(0xffffff), hex(0xc1d2ee), hex(0xffffff), hex(0x0a3f9c)),
+            ThemeKind::Calm => (hex(CALM_PANEL), hex(CALM_INK), hexa(CALM_INK, 0.35), hex(CALM_INK), hexa(CALM_INK, 0.07), hex(CALM_PANEL), hexa(CALM_INK, 0.12)),
+            ThemeKind::Dusk => (hex(0x1a2033), hex(DUSK_TEXT), hexa(DUSK_TEXT, 0.35), hex(DUSK_TEXT), hexa(0xffffff, 0.08), hex(DUSK_GROUND), hexa(0xffffff, 0.14)),
+        };
+        let (pad, head_h, time_px, cell_h) = match t {
+            ThemeKind::Classic => (12.0, 86.0, 30.0, 34.0),
+            ThemeKind::Calm => (20.0, 104.0, 40.0, 38.0),
+            ThemeKind::Dusk => (18.0, 100.0, 38.0, 37.0),
+        };
+        let full = R::new(0.0, 0.0, lw, lh);
+        dc.cv.fill(full, bg);
+
+        // header: live time and today's date
+        let time = if t == ThemeKind::Classic {
+            let h = match st.wHour % 12 {
+                0 => 12,
+                h => h,
+            };
+            format!("{}:{:02}:{:02} {}", h, st.wMinute, st.wSecond, if st.wHour < 12 { "AM" } else { "PM" })
+        } else {
+            format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
+        };
+        let date = format!(
+            "{}, {} {}, {}",
+            DAYS[st.wDayOfWeek as usize % 7],
+            MONTHS[(st.wMonth as usize + 11) % 12],
+            st.wDay,
+            st.wYear
+        );
+        let head = R::new(0.0, 0.0, lw, head_h);
+        if t == ThemeKind::Classic {
+            dc.cv.vgrad(head, 0.0, &[(0.0, hex(0x3d8af7)), (0.12, hex(0x2a6fe8)), (1.0, hex(0x1554d0))]);
+            dc.cv.line(0.0, head_h - 0.5, lw, head_h - 0.5, hex(0x0a3f9c), 1.0);
+        }
+        let tw = if t == ThemeKind::Classic { 400 } else { 300 };
+        dc.cv.text(&time, R::new(pad + 4.0, 12.0, lw - 2.0 * pad, time_px + 10.0), &Font::new(fam, time_px, tw), band_ink, Align::Left);
+        let date_c = if t == ThemeKind::Classic { hexa(0xffffff, 0.9) } else { accent };
+        dc.cv.text(&date, R::new(pad + 4.0, head_h - 34.0, lw - 2.0 * pad, 20.0), &Font::new(fam, 13.0, if t == ThemeKind::Classic { 400 } else { 600 }), date_c, Align::Left);
+        if t != ThemeKind::Classic {
+            dc.cv.line(pad, head_h - 0.5, lw - pad, head_h - 0.5, border, 1.0);
+        }
+
+        // month title and arrows
+        let (y, m) = self.cal_month;
+        let my = head_h + 12.0;
+        let title = format!("{} {}", MONTHS[(m as usize + 11) % 12], y);
+        let tf = Font::new(fam, 14.0, 600);
+        let ttw = dc.cv.measure(&title, &tf) + 16.0;
+        let tr = R::new(pad - 4.0, my, ttw, 30.0);
+        let this_month = (y, m) == (st.wYear as i32, st.wMonth as u32);
+        if !this_month && dc.hov(&Hit::CalToday) {
+            dc.cv.fill_rr(tr, 4.0, hov);
+        }
+        dc.cv.text(&title, R::new(tr.x + 8.0, tr.y, tr.w, tr.h), &tf, ink, Align::Left);
+        if !this_month {
+            dc.hit(tr, Hit::CalToday); // back to today
+        }
+        for (i, h) in [(0, Hit::CalPrev), (1, Hit::CalNext)] {
+            let r = R::new(lw - pad - 64.0 + i as f32 * 34.0, my, 30.0, 30.0);
+            if dc.hov(&h) {
+                dc.cv.fill_rr(r, if t == ThemeKind::Classic { 3.0 } else { 8.0 }, hov);
+            }
+            let (cx, cy) = (r.x + 15.0, r.y + 15.0);
+            let d = if i == 0 { 1.0 } else { -1.0 };
+            dc.cv.line(cx + 2.5 * d, cy - 5.0, cx - 2.5 * d, cy, ink, 1.6);
+            dc.cv.line(cx - 2.5 * d, cy, cx + 2.5 * d, cy + 5.0, ink, 1.6);
+            dc.hit(r, h);
+        }
+
+        // weekday initials and the 6-week grid
+        let first = calendar::first_day_of_week();
+        let cw = (lw - 2.0 * pad) / 7.0;
+        let wy = my + 38.0;
+        let wf = Font::new(fam, 11.5, 600);
+        for c in 0..7u32 {
+            let wd = (first + c) % 7;
+            dc.cv.text(&DAYS[wd as usize][..2], R::new(pad + c as f32 * cw, wy, cw, 18.0), &wf, dim, Align::Center);
+        }
+        let gy = wy + 22.0;
+        let df = Font::new(fam, 13.0, 400);
+        let bold = Font::new(fam, 13.0, 700);
+        for (i, (cy_, cm, cd)) in calendar::grid(y, m, first).iter().enumerate() {
+            let r = R::new(pad + (i % 7) as f32 * cw, gy + (i / 7) as f32 * cell_h, cw, cell_h);
+            let today = (*cy_, *cm, *cd) == (st.wYear as i32, st.wMonth as u32, st.wDay as u32);
+            let other = *cm != m;
+            let (cx, cyy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            let rad = (cell_h.min(cw) / 2.0 - 2.0).max(10.0);
+            if today {
+                match t {
+                    ThemeKind::Classic => dc.cv.fill_rr(R::new(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0), 2.0, accent),
+                    _ => dc.cv.fill_circle(cx, cyy, rad, accent),
+                }
+            }
+            let c = if today { today_ink } else if other { dim } else { ink };
+            dc.cv.text(&cd.to_string(), r, if today { &bold } else { &df }, c, Align::Center);
+        }
+
+        dc.cv.stroke_rr(R::new(0.5, 0.5, lw - 1.0, lh - 1.0), 0.0, border, 1.0);
+    }
+
     pub fn draw_tip(&self, dc: &mut Dc) {
         use crate::app::{TIP_FONT_SIZE, TIP_LINE, TIP_PAD};
         dc.ui();
@@ -618,7 +729,12 @@ impl App {
             dc.cv.fill_circle(gr.right() - 3.0, gr.y + 4.0, 3.5, hex(0xff8c1a)); // update waiting
         }
         dc.hit(gr, Hit::SettingsBtn);
+        let cr = R::new(tr.x + 38.0 + iw, 4.0, tw + 12.0, lh - 8.0);
+        if dc.hov(&Hit::Clock) || self.cal_visible {
+            dc.cv.fill_rr(cr, 3.0, hexa(0xffffff, if self.cal_visible { 0.22 } else { 0.14 }));
+        }
         dc.cv.text(&clock, R::new(tr.x + 42.0 + iw, 0.0, tw + 4.0, lh), &cf, hex(0xffffff), Align::Left);
+        dc.hit(cr, Hit::Clock);
 
         // task buttons
         let x0 = 124.0;
@@ -772,7 +888,12 @@ impl App {
             dc.cv.fill_circle(gr.right() - 3.0, gr.y + 4.0, 3.5, hex(0xff8c1a)); // update waiting
         }
         dc.hit(gr, Hit::SettingsBtn);
+        let cr = R::new(pill.x + 50.0 + iw, pill.y + 14.0, tw + 14.0, 36.0);
+        if dc.hov(&Hit::Clock) || self.cal_visible {
+            dc.cv.fill_rr(cr, 10.0, hexa(CALM_INK, 0.07));
+        }
         dc.cv.text(&clock, R::new(pill.x + 54.0 + iw, pill.y, tw + 4.0, 64.0), &cf, ink, Align::Left);
+        dc.hit(cr, Hit::Clock);
     }
 
     fn draw_dusk_top(&self, dc: &mut Dc) {
@@ -788,7 +909,14 @@ impl App {
         let st = now();
         let center = format!("{}  ·  {}", short_date(&st), clock24(&st));
         dc.cv.text(&active, R::new(16.0, 0.0, (lw / 2.0 - 140.0).max(80.0), lh), &Font::new(fam, 13.0, 600), hex(DUSK_TEXT), Align::Left);
-        dc.cv.text(&center, R::new(lw / 2.0 - 150.0, 0.0, 300.0, lh), &Font::new(fam, 13.0, 500), hex(DUSK_TEXT), Align::Center);
+        let cfont = Font::new(fam, 13.0, 500);
+        let cw = dc.cv.measure(&center, &cfont) + 20.0;
+        let cr = R::new(lw / 2.0 - cw / 2.0, (lh - 28.0) / 2.0, cw, 28.0);
+        if dc.hov(&Hit::Clock) || self.cal_visible {
+            dc.cv.fill_rr(cr, 8.0, hexa(0xffffff, 0.12));
+        }
+        dc.cv.text(&center, R::new(lw / 2.0 - 150.0, 0.0, 300.0, lh), &cfont, hex(DUSK_TEXT), Align::Center);
+        dc.hit(cr, Hit::Clock);
         let gr = R::new(lw - 16.0 - 28.0, (lh - 28.0) / 2.0, 28.0, 28.0);
         let (items, over) = self.tray_items(dc, 14);
         let iw = self.tray_width(&items, over, 30.0);
