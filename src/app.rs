@@ -48,6 +48,8 @@ const TIMER_PLACE: usize = 3;
 const TIMER_RELAYOUT: usize = 4;
 /// Re-scan the desktop folder (after a context-menu command such as Delete).
 const TIMER_DESK: usize = 9;
+/// Tray slide animation frames.
+const TIMER_TRAY: usize = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
@@ -112,6 +114,8 @@ pub enum Hit {
     Autostart(bool),
     Tray(u64),
     TrayMore,
+    /// Arrow that slides the tray icons in and out.
+    TrayToggle,
     /// Overflow button of the task area on a monitor.
     TaskMore(usize),
 }
@@ -253,6 +257,8 @@ pub struct App {
     pub minute: u16,
     /// How many tray icons the primary bar could show (rest go to the overflow menu).
     pub tray_shown: Cell<usize>,
+    /// How far the tray icons are slid out: 0 = hidden, 1 = shown (animated).
+    pub tray_open: Cell<f32>,
     /// How many of a monitor's tasks its bar shows (rest go to the overflow menu).
     pub task_shown: RefCell<HashMap<usize, usize>>,
     pub user: String,
@@ -463,6 +469,7 @@ pub fn run() -> i32 {
     register_class(w!("RetroShellSettings"), false);
 
     let settings = Settings::load();
+    let tray_collapsed = settings.tray_collapsed;
     let mons = monitors::enumerate();
     let dpi = mons[0].dpi;
     let scale = settings.effective_scale(dpi);
@@ -535,6 +542,7 @@ pub fn run() -> i32 {
         registered: Default::default(),
         minute: st.wMinute,
         tray_shown: Cell::new(0),
+        tray_open: Cell::new(if tray_collapsed { 0.0 } else { 1.0 }),
         task_shown: RefCell::new(HashMap::new()),
         user: std::env::var("USERNAME").unwrap_or_else(|_| "User".into()),
     };
@@ -1677,6 +1685,13 @@ impl App {
             Hit::Task(h) => cmds.push(Cmd::TaskClick(h)),
             Hit::Tray(id) => cmds.push(Cmd::TrayEvent(id, tray::Ev::LUp, sx, sy)),
             Hit::TrayMore => cmds.push(Cmd::TrayOverflow(sx, sy)),
+            Hit::TrayToggle => {
+                self.settings.tray_collapsed = !self.settings.tray_collapsed;
+                self.settings.save();
+                unsafe {
+                    SetTimer(Some(self.ctrl), TIMER_TRAY, 15, None);
+                }
+            }
             Hit::TaskMore(m) => cmds.push(Cmd::TaskOverflow(m, sx, sy)),
             Hit::Pin(i) | Hit::Prog(i) => cmds.extend(self.launch_prog(i)),
             Hit::Recent(i) => {
@@ -1836,6 +1851,20 @@ impl App {
                         let _ = KillTimer(Some(hwnd), id);
                     }
                     return (Some(LRESULT(0)), vec![Cmd::RedrawAll]);
+                }
+                if id == TIMER_TRAY {
+                    let target = if self.settings.tray_collapsed { 0.0 } else { 1.0 };
+                    let p = self.tray_open.get();
+                    // ~180 ms from one end to the other
+                    let next = if target > p { (p + 0.09).min(1.0) } else { (p - 0.09).max(0.0) };
+                    self.tray_open.set(next);
+                    if next == target {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), id);
+                        }
+                    }
+                    self.redraw_tray_bars();
+                    return (Some(LRESULT(0)), vec![]);
                 }
                 if id == TIMER_DESK {
                     unsafe {

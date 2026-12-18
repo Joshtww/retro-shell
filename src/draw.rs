@@ -424,13 +424,39 @@ impl App {
         (shown, over)
     }
 
-    fn tray_width(items: &[TrayIcon], over: bool, step: f32) -> f32 {
-        (items.len() + over as usize) as f32 * step
+    /// Width of the tray: the slide arrow plus the icons, as far as they are slid out.
+    fn tray_width(&self, items: &[TrayIcon], over: bool, step: f32) -> f32 {
+        if items.is_empty() && !over {
+            return 0.0;
+        }
+        tray_arrow_w(step) + (items.len() + over as usize) as f32 * step * self.tray_open.get()
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_tray(&self, dc: &mut Dc, items: &[TrayIcon], over: bool, x: f32, cy: f32, size: f32, step: f32, hov: C, radius: f32, glyph: C) {
-        let mut x = x;
+        if items.is_empty() && !over {
+            return;
+        }
+        // slide arrow: '<' brings the icons out, '>' tucks them away (as in XP)
+        let aw = tray_arrow_w(step);
+        let ar = R::new(x + 1.0, cy - size / 2.0 - 4.0, aw - 2.0, size + 8.0);
+        if dc.hov(&Hit::TrayToggle) {
+            dc.cv.fill_rr(ar, radius, hov);
+        }
+        let open = self.tray_open.get();
+        let (cx, d) = (ar.x + ar.w / 2.0, if self.settings.tray_collapsed { -1.0 } else { 1.0 });
+        dc.cv.line(cx - 2.0 * d, cy - 4.5, cx + 2.0 * d, cy, glyph, 1.6);
+        dc.cv.line(cx + 2.0 * d, cy, cx - 2.0 * d, cy + 4.5, glyph, 1.6);
+        dc.hit(ar, Hit::TrayToggle);
+        // icons sit against the right end and slide out from under the arrow
+        let full = (items.len() + over as usize) as f32 * step;
+        let region = R::new(x + aw, cy - size / 2.0 - 6.0, full * open, size + 12.0);
+        if region.w < 1.0 {
+            return;
+        }
+        let mut x = region.right() - full;
+        let interactive = open >= 0.999;
+        dc.cv.clip(region);
         let cell = |x: f32| R::new(x + 1.0, cy - size / 2.0 - 4.0, step - 2.0, size + 8.0);
         for t in items {
             let hr = cell(x);
@@ -440,7 +466,9 @@ impl App {
             if let Some(ic) = &t.icon {
                 dc.cv.icon(ic, R::new(x + (step - size) / 2.0, cy - size / 2.0, size, size));
             }
-            dc.hit(hr, Hit::Tray(t.id));
+            if interactive {
+                dc.hit(hr, Hit::Tray(t.id));
+            }
             x += step;
         }
         if over {
@@ -451,8 +479,11 @@ impl App {
             let cx = x + step / 2.0;
             dc.cv.line(cx - 4.5, cy + 2.5, cx, cy - 2.0, glyph, 1.6);
             dc.cv.line(cx, cy - 2.0, cx + 4.5, cy + 2.5, glyph, 1.6);
-            dc.hit(hr, Hit::TrayMore);
+            if interactive {
+                dc.hit(hr, Hit::TrayMore);
+            }
         }
+        dc.cv.unclip();
     }
 
     pub fn draw_tip(&self, dc: &mut Dc) {
@@ -531,7 +562,7 @@ impl App {
         let cf = Font::new(fam, 12.0, 400);
         let tw = dc.cv.measure(&clock, &cf);
         let (items, over) = self.tray_items(dc, 12);
-        let iw = Self::tray_width(&items, over, 22.0);
+        let iw = self.tray_width(&items, over, 22.0);
         let tray_w = 14.0 + iw + 18.0 + 10.0 + tw + 14.0;
         let tr = R::new(lw - tray_w, 0.0, tray_w, lh);
         dc.cv.vgrad(tr, 0.0, &[(0.0, hex(0x18a0f0)), (0.1, hex(0x0f8ee0)), (1.0, hex(0x0b76cc))]);
@@ -682,7 +713,7 @@ impl App {
         let cf = Font::new(fam, 13.0, 500);
         let tw = dc.cv.measure(&clock, &cf);
         let (items, over) = self.tray_items(dc, 10);
-        let iw = Self::tray_width(&items, over, 32.0);
+        let iw = self.tray_width(&items, over, 32.0);
         let pw = 18.0 + iw + 24.0 + 12.0 + tw + 18.0;
         let pill = R::new(lw - 20.0 - pw, lh - 20.0 - 64.0, pw, 64.0);
         dc.cv.fill_rr(pill, 20.0, hexa(CALM_PANEL, 0.82));
@@ -713,7 +744,7 @@ impl App {
         dc.cv.text(&center, R::new(lw / 2.0 - 150.0, 0.0, 300.0, lh), &Font::new(fam, 13.0, 500), hex(DUSK_TEXT), Align::Center);
         let gr = R::new(lw - 16.0 - 28.0, (lh - 28.0) / 2.0, 28.0, 28.0);
         let (items, over) = self.tray_items(dc, 14);
-        let iw = Self::tray_width(&items, over, 30.0);
+        let iw = self.tray_width(&items, over, 30.0);
         self.draw_tray(dc, &items, over, gr.x - 8.0 - iw, lh / 2.0, 18.0, 30.0, hexa(0xffffff, 0.12), 8.0, hex(DUSK_TEXT));
         if dc.hov(&Hit::SettingsBtn) {
             dc.cv.fill_rr(gr, 8.0, hexa(0xffffff, 0.12));
@@ -1241,4 +1272,9 @@ fn fit(n: usize, avail: f32, step: f32, more_step: f32) -> (usize, Option<f32>) 
     let k = ((avail - more_step).max(0.0) / step).floor() as usize;
     let k = k.min(n);
     (k, Some(k as f32 * step))
+}
+
+/// Width of the tray's slide arrow for a tray of `step` px per icon.
+fn tray_arrow_w(step: f32) -> f32 {
+    (step * 0.8).round()
 }

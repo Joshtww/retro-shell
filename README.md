@@ -60,6 +60,7 @@ This produces `target\release\retro-shell.exe`, a single exe of about 600 KB. It
 ### Tray icons
 
 - Other apps' notification icons (Steam, Discord, Bluetooth...) show in the bar: Classic's blue tray, Calm's clock pill, Dusk's top bar. They appear on the primary monitor only.
+- The arrow at the tray's left end slides the icons shut (`<`) or back open (`>`); the choice is remembered.
 - Click, double-click, right-click (the app's own menu) and hover all reach the app the same way the Windows taskbar delivers them. Hovering shows the app's tooltip.
 - Icons that don't fit go behind a chevron (`^`). It opens a menu, and choosing an entry clicks that icon.
 - How it works: Retro Shell owns a hidden `Shell_TrayWnd` window placed ahead of Explorer's, so `Shell_NotifyIcon` reaches it first. Every message is forwarded unchanged to Explorer's real tray, as are taskbar commands (`WM_COMMAND`, e.g. Show desktop). Explorer therefore always has every icon, and when Retro Shell exits or crashes, apps carry on with Explorer's tray.

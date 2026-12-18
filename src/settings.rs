@@ -34,6 +34,8 @@ pub struct Settings {
     pub desk_pos: std::collections::HashMap<String, (u32, u32)>,
     /// Pinned apps (program targets) in order; None = the built-in default set.
     pub pins: Option<Vec<String>>,
+    /// Tray icons hidden behind the arrow at the tray's left end.
+    pub tray_collapsed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +57,7 @@ impl Default for Settings {
             recent: Vec::new(),
             desk_pos: Default::default(),
             pins: None,
+            tray_collapsed: false,
         }
     }
 }
