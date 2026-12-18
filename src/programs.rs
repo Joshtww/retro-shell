@@ -204,6 +204,48 @@ pub struct DesktopItem {
     pub icon_src: String,
 }
 
+/// The Windows account picture of the signed-in user (largest available).
+pub fn account_picture() -> Option<String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut tok = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).ok()?;
+        let mut buf = vec![0u8; 256];
+        let mut n = 0u32;
+        let ok = GetTokenInformation(tok, TokenUser, Some(buf.as_mut_ptr() as *mut _), buf.len() as u32, &mut n);
+        let _ = CloseHandle(tok);
+        ok.ok()?;
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid = PWSTR::null();
+        ConvertSidToStringSidW(tu.User.Sid, &mut sid).ok()?;
+        let sid_s = sid.to_string().ok()?;
+        let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(sid.0 as *mut _)));
+        let key: Vec<u16> = format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AccountPicture\\Users\\{sid_s}")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        for name in ["Image448", "Image240", "Image192", "Image96"] {
+            let v: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            let mut out = [0u16; 520];
+            let mut len = (out.len() * 2) as u32;
+            if RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), PCWSTR(v.as_ptr()), RRF_RT_REG_SZ, None, Some(out.as_mut_ptr() as *mut _), Some(&mut len))
+                .is_ok()
+            {
+                let n = out.iter().position(|c| *c == 0).unwrap_or(0);
+                let p = String::from_utf16_lossy(&out[..n]);
+                if Path::new(&p).exists() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+}
+
 pub fn desktop_items(sort: crate::settings::DeskSort) -> Vec<DesktopItem> {
     let mut v = vec![
         DesktopItem {

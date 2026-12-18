@@ -41,6 +41,8 @@ pub const WM_ICONS_READY: u32 = WM_APP + 10;
 enum Key {
     Path(String, u32),
     Window(isize, u32),
+    /// A picture file, centre-cropped to a square (bool: cut to a circle).
+    Image(String, u32, bool),
 }
 
 struct Shared {
@@ -89,6 +91,7 @@ fn worker(rx: Arc<Mutex<Receiver<Key>>>) {
                     raw
                 }
                 Key::Window(h, s) => load_window(HWND(*h as *mut _), *s),
+                Key::Image(p, s, round) => load_image(p, *s, *round),
             }
         };
         shared().done.lock().unwrap().insert(key, raw);
@@ -129,6 +132,12 @@ fn get(key: Key) -> Option<Rc<Icon>> {
 /// Icon of a file system path or shell parsing name. Returns None until loaded.
 pub fn for_path(path: &str, size: u32) -> Option<Rc<Icon>> {
     get(Key::Path(path.to_string(), size))
+}
+
+/// A picture file as a `size` px square, optionally cut to a circle.
+/// Returns None until loaded (or if the file can't be read).
+pub fn picture(path: &str, size: u32, round: bool) -> Option<Rc<Icon>> {
+    get(Key::Image(path.to_string(), size, round))
 }
 
 /// Icon for a top-level window. Returns None until loaded.
@@ -179,6 +188,49 @@ unsafe fn hbitmap_pixels(hbm: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     Some((w, h, px))
+}
+
+unsafe fn load_image(path: &str, size: u32, round: bool) -> Option<Raw> {
+    let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+    let w: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+    let dec = f
+        .CreateDecoderFromFilename(PCWSTR(w.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)
+        .ok()?;
+    let frame = dec.GetFrame(0).ok()?;
+    let (mut iw, mut ih) = (0u32, 0u32);
+    frame.GetSize(&mut iw, &mut ih).ok()?;
+    if iw == 0 || ih == 0 {
+        return None;
+    }
+    // centre square
+    let side = iw.min(ih);
+    let clip = f.CreateBitmapClipper().ok()?;
+    let rc = WICRect { X: ((iw - side) / 2) as i32, Y: ((ih - side) / 2) as i32, Width: side as i32, Height: side as i32 };
+    clip.Initialize(&frame, &rc).ok()?;
+    let sc = f.CreateBitmapScaler().ok()?;
+    sc.Initialize(&clip, size, size, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+    let conv = f.CreateFormatConverter().ok()?;
+    conv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
+        .ok()?;
+    let mut px = vec![0u8; (size * size * 4) as usize];
+    conv.CopyPixels(std::ptr::null(), size * 4, &mut px).ok()?;
+    if round {
+        // soft-edged circle (pixels are premultiplied: scale every channel)
+        let c = size as f32 / 2.0;
+        for y in 0..size {
+            for x in 0..size {
+                let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
+                let k = (c - d + 0.5).clamp(0.0, 1.0);
+                if k < 1.0 {
+                    let i = ((y * size + x) * 4) as usize;
+                    for ch in &mut px[i..i + 4] {
+                        *ch = (*ch as f32 * k) as u8;
+                    }
+                }
+            }
+        }
+    }
+    Some(Raw { w: size, h: size, px })
 }
 
 unsafe fn load_path(path: &str, size: u32) -> Option<Raw> {

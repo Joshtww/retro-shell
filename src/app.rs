@@ -103,6 +103,8 @@ pub enum Hit {
     AllPrograms,
     BackFromAll,
     Search,
+    /// The Start menu's user picture (click: choose one).
+    Avatar,
     ExitShell,
     BackToWindows,
     LogOff,
@@ -177,6 +179,10 @@ pub enum Cmd {
     TaskMenu(isize, i32, i32),
     ShellMenu(i32, i32),
     ToggleLauncher,
+    /// Pick a Start menu picture with a file dialog, then reopen Start.
+    ChooseAvatar,
+    /// Right-click on the picture: choose / use the account picture.
+    AvatarMenu(i32, i32, HWND),
     HideLauncher,
     ShowSettings,
     Relayout,
@@ -271,6 +277,8 @@ pub struct App {
     /// How many of a monitor's tasks its bar shows (rest go to the overflow menu).
     pub task_shown: RefCell<HashMap<usize, usize>>,
     pub user: String,
+    /// Windows account picture, looked up once at start.
+    pub account_pic: Option<String>,
 }
 
 thread_local! {
@@ -582,6 +590,7 @@ pub fn run() -> i32 {
         tray_open: Cell::new(if tray_collapsed { 0.0 } else { 1.0 }),
         task_shown: RefCell::new(HashMap::new()),
         user: std::env::var("USERNAME").unwrap_or_else(|_| "User".into()),
+        account_pic: programs::account_picture(),
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
 
@@ -771,6 +780,25 @@ fn run_cmd(c: Cmd) {
         Cmd::TrayOverflow(x, y) => tray_overflow(x, y),
         Cmd::TaskOverflow(m, x, y) => task_overflow(m, x, y),
         Cmd::PinMenu(p, x, y, owner) => pin_menu(p, x, y, owner),
+        Cmd::ChooseAvatar => choose_avatar(),
+        Cmd::AvatarMenu(x, y, owner) => {
+            let custom = with_app(|a| a.settings.avatar.is_some()).unwrap_or(false);
+            let mut items: Vec<(u32, &str)> = vec![(1, "Choose a picture…")];
+            if custom {
+                items.push((2, "Use my Windows account picture"));
+            }
+            match popup_on(owner, &items, x, y) {
+                1 => choose_avatar(),
+                2 => {
+                    with_app(|a| {
+                        a.settings.avatar = None;
+                        a.settings.save();
+                    });
+                    redraw_all();
+                }
+                _ => {}
+            }
+        }
         Cmd::DeskMenu(i, x, y) => {
             let Some((ctrl, name)) = with_app(|a| (a.ctrl, a.desk_items.get(i).map(|d| d.icon_src.clone()))) else { return };
             let Some(name) = name else { return };
@@ -1269,6 +1297,44 @@ fn hide_tip() {
 }
 
 /// Open / pin / unpin / reorder one program.
+/// Ask for a picture file and use it in the Start menu (saved in settings).
+fn choose_avatar() {
+    run_cmd(Cmd::HideLauncher);
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    let picked = unsafe {
+        (|| -> Option<String> {
+            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let specs = [
+                COMDLG_FILTERSPEC { pszName: w!("Pictures"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff") },
+                COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
+            ];
+            dlg.SetFileTypes(&specs).ok()?;
+            dlg.SetTitle(w!("Choose your Start menu picture")).ok()?;
+            if let Some(dir) = programs::known_folder(&FOLDERID_Pictures) {
+                let d: Vec<u16> = dir.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(d.as_ptr()), None) {
+                    let _ = dlg.SetFolder(&item);
+                }
+            }
+            dlg.Show(None).ok()?; // cancelled -> Err
+            let item = dlg.GetResult().ok()?;
+            let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        })()
+    };
+    if let Some(path) = picked {
+        safety::log(&format!("start menu picture: {path}"));
+        with_app(|a| {
+            a.settings.avatar = Some(path);
+            a.settings.save();
+        });
+        run_cmd(Cmd::ToggleLauncher);
+    }
+}
+
 fn pin_menu(p: usize, x: i32, y: i32, owner: HWND) {
     let Some((pos, n, list)) = with_app(|a| (a.pins.iter().position(|&q| q == p), a.pins.len(), a.settings.theme == ThemeKind::Classic))
     else {
@@ -1475,6 +1541,11 @@ impl Drop for SlowGuard {
 // ---------------------------------------------------------------------------
 
 impl App {
+    /// The Start menu picture: the one chosen in settings, else the account picture.
+    pub fn avatar_path(&self) -> Option<&str> {
+        self.settings.avatar.as_deref().filter(|p| std::path::Path::new(p).exists()).or(self.account_pic.as_deref())
+    }
+
     pub fn accent(&self) -> crate::gfx::C {
         use crate::theme::*;
         match self.settings.theme {
@@ -1865,6 +1936,7 @@ impl App {
                 cmds.push(Cmd::RedrawAll);
             }
             Hit::Search => {}
+            Hit::Avatar => cmds.push(Cmd::ChooseAvatar),
             Hit::ExitShell => cmds.push(Cmd::Exit),
             Hit::BackToWindows => {
                 cmds.push(Cmd::HideLauncher);
@@ -2324,6 +2396,10 @@ impl App {
                         let owner = if kind == Kind::Launcher { hwnd } else { self.ctrl };
                         return (Some(LRESULT(0)), vec![Cmd::PinMenu(p, sx, sy, owner)]);
                     }
+                }
+                if kind == Kind::Launcher && hit == Hit::Avatar {
+                    let (sx, sy) = Self::screen_pt(hwnd, x, y);
+                    return (Some(LRESULT(0)), vec![Cmd::AvatarMenu(sx, sy, hwnd)]);
                 }
                 if kind == Kind::Launcher || kind == Kind::Settings {
                     return (Some(LRESULT(0)), vec![]);

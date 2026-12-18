@@ -180,11 +180,32 @@ fn glyph_tile(cv: &Canvas, x: f32, y: f32, s: f32, bg: u32, kind: u8) {
 }
 
 /// The Retro Shell start logo: white disc, green wave, orange sun dot (original).
-fn start_logo(cv: &Canvas, x: f32, y: f32) {
-    cv.fill_circle(x + 11.0, y + 11.0, 10.0, hex(0xffffff));
-    let p = Path::new().m(x + 4.0, y + 12.0).q(x + 7.5, y + 8.0, x + 11.0, y + 12.0).t(x + 18.0, y + 12.0).done();
-    cv.stroke_path(&p, hex(0x2f8a2f), 2.2);
-    cv.fill_circle(x + 11.0, y + 7.0, 2.2, hex(0xf0a23a));
+/// Retro Shell's own mark (original artwork): a white disc with a green wave
+/// and an orange sun, drawn `s` px wide with a soft drop shadow.
+fn start_logo(cv: &Canvas, x: f32, y: f32, s: f32) {
+    let k = s / 22.0;
+    let (cx, cy, r) = (x + 11.0 * k, y + 11.0 * k, 10.0 * k);
+    cv.fill_circle(cx + 1.2 * k, cy + 1.5 * k, r, hexa(0x0c3a0a, 0.45));
+    cv.fill_circle(cx, cy, r, hex(0xffffff));
+    let p = Path::new()
+        .m(x + 4.0 * k, y + 12.0 * k)
+        .q(x + 7.5 * k, y + 8.0 * k, x + 11.0 * k, y + 12.0 * k)
+        .t(x + 18.0 * k, y + 12.0 * k)
+        .done();
+    cv.stroke_path(&p, hex(0x2f8a2f), 2.2 * k);
+    cv.fill_circle(cx, y + 7.0 * k, 2.2 * k, hex(0xf0a23a));
+}
+
+/// Simple head-and-shoulders mark for an empty user picture.
+fn glyph_person(cv: &Canvas, r: R, c: C) {
+    let cx = r.x + r.w / 2.0;
+    cv.fill_circle(cx, r.y + r.h * 0.38, r.w * 0.17, c);
+    let sh = Path::new()
+        .m(r.x + r.w * 0.2, r.bottom() - r.h * 0.1)
+        .q(cx, r.y + r.h * 0.42, r.right() - r.w * 0.2, r.bottom() - r.h * 0.1)
+        .z()
+        .done();
+    cv.fill_path(&sh, c);
 }
 
 pub(crate) fn icon_px(sz: IconSize) -> f32 {
@@ -540,23 +561,34 @@ impl App {
         dc.cv.vgrad(R::new(0.0, 0.0, lw, lh), 0.0, &[(0.0, hex(0x3f8cf0)), (0.1, hex(0x245edb)), (0.5, hex(0x2257d5)), (1.0, hex(0x1a48b8))]);
 
         // start button
-        let sr = R::new(0.0, 0.0, 104.0, lh);
+        // glossy green pill: square on the left, round on the right; lighter
+        // on hover, darker while Start is open
+        let sr = R::new(0.0, 0.0, 118.0, lh);
         let open = self.launcher_visible;
         let hov = dc.hov(&Hit::Start);
-        let stops: [(f32, C); 4] = if open {
-            [(0.0, hex(0x2f8a2f)), (0.15, hex(0x2a7a2a)), (0.85, hex(0x2f8a2f)), (1.0, hex(0x379b37))]
+        let stops: [(f32, C); 5] = if open {
+            [(0.0, hex(0x2a7a22)), (0.1, hex(0x23701c)), (0.5, hex(0x1f6a18)), (0.9, hex(0x1b5f15)), (1.0, hex(0x174f12))]
         } else if hov {
-            [(0.0, hex(0x79d679)), (0.15, hex(0x47b047)), (0.85, hex(0x379b37)), (1.0, hex(0x2f8a2f))]
+            [(0.0, hex(0x8fe07a)), (0.1, hex(0x5cc248)), (0.5, hex(0x45ab33)), (0.9, hex(0x369a26)), (1.0, hex(0x2b7e1f))]
         } else {
-            [(0.0, hex(0x5fc35f)), (0.15, hex(0x379b37)), (0.85, hex(0x2f8a2f)), (1.0, hex(0x2a7a2a))]
+            [(0.0, hex(0x7bd166)), (0.1, hex(0x4db23a)), (0.5, hex(0x3a9a2b)), (0.9, hex(0x2e8a22)), (1.0, hex(0x23701a))]
         };
-        let p = rr_path(sr, 0.0, 16.0, 16.0, 0.0);
+        let rad = (lh * 0.46).min(20.0);
+        let p = rr_path(sr, 0.0, rad, rad, 0.0);
         dc.cv.fill_path_grad(&p, (0.0, 0.0), (0.0, lh), &stops);
-        dc.cv.line(sr.right() - 1.0, 14.0, sr.right() - 1.0, lh - 14.0, hexa(0x000000, 0.18), 2.0);
-        start_logo(dc.cv, 12.0, (lh - 22.0) / 2.0);
-        let sf = Font::new(fam, 19.0, 700).italic();
-        dc.cv.text("start", R::new(43.0, 1.0, 60.0, lh), &sf, hex(0x1a4a1a), Align::Left);
-        dc.cv.text("start", R::new(42.0, 0.0, 60.0, lh), &sf, hex(0xffffff), Align::Left);
+        // gloss on the upper half, and a dark rim that deepens round the right end
+        let gloss_a = if open { 0.10 } else { 0.28 };
+        dc.cv.fill_path_grad(&p, (0.0, 0.0), (0.0, lh), &[(0.0, hexa(0xffffff, gloss_a)), (0.42, hexa(0xffffff, gloss_a * 0.35)), (0.5, hexa(0xffffff, 0.0)), (1.0, hexa(0xffffff, 0.0))]);
+        dc.cv.fill_path_grad(&p, (sr.right() - rad * 1.6, 0.0), (sr.right(), 0.0), &[(0.0, hexa(0x000000, 0.0)), (1.0, hexa(0x0b3a08, 0.45))]);
+        dc.cv.stroke_path(&p, hexa(0x0e4a0a, 0.55), 1.0);
+        dc.cv.line(1.0, 1.0, sr.right() - rad, 1.0, hexa(0xffffff, if open { 0.15 } else { 0.45 }), 1.0);
+        let dy = if open { 1.0 } else { 0.0 };
+        let ls = (lh * 0.6).min(24.0);
+        start_logo(dc.cv, 10.0, (lh - ls) / 2.0 + dy, ls);
+        let sf = Font::new(fam, (lh * 0.55).min(22.0), 700).italic();
+        let tr = R::new(16.0 + ls, dy, sr.w - ls - 16.0, lh);
+        dc.cv.text("start", R::new(tr.x + 1.5, tr.y + 1.5, tr.w, tr.h), &sf, hexa(0x0c3a0a, 0.85), Align::Left);
+        dc.cv.text("start", tr, &sf, hex(0xffffff), Align::Left);
         dc.hit(sr, Hit::Start);
 
         // tray
@@ -580,7 +612,7 @@ impl App {
         dc.cv.text(&clock, R::new(tr.x + 42.0 + iw, 0.0, tw + 4.0, lh), &cf, hex(0xffffff), Align::Left);
 
         // task buttons
-        let x0 = 110.0;
+        let x0 = 124.0;
         let avail = tr.x - 6.0 - x0;
         let n = tasks.len();
         let gap = 4.0;
@@ -857,8 +889,18 @@ impl App {
         dc.cv.fill(R::new(2.0, 56.0, lw - 4.0, 8.0), hex(0x0f47b5));
         dc.cv.fill(R::new(2.0, 62.0, lw - 4.0, 2.0), hex(0xf0a23a));
         let av = R::new(12.0, 11.0, 44.0, 44.0);
-        dc.cv.grad(av, 4.0, (av.x, av.y), (av.right(), av.bottom()), &[(0.0, hex(0xffcf6e)), (1.0, hex(0xe2762b))]);
+        let pic = self.avatar_path().and_then(|p| icons::picture(p, dc.px(44.0) as u32, false));
+        if let Some(ic) = pic {
+            dc.cv.icon(&ic, av);
+        } else {
+            dc.cv.grad(av, 4.0, (av.x, av.y), (av.right(), av.bottom()), &[(0.0, hex(0xffcf6e)), (1.0, hex(0xe2762b))]);
+            glyph_person(dc.cv, av, hexa(0xffffff, 0.9));
+        }
+        if dc.hov(&Hit::Avatar) {
+            dc.cv.fill_rr(av, 4.0, hexa(0xffffff, 0.18));
+        }
         dc.cv.stroke_rr(av, 4.0, hex(0xffffff), 2.0);
+        dc.hit(av, Hit::Avatar);
         let uf = Font::new(fam, 16.0, 700);
         dc.cv.text(&self.user, R::new(67.0, 3.0, 300.0, 62.0), &uf, hex(0x0a246a), Align::Left);
         dc.cv.text(&self.user, R::new(66.0, 2.0, 300.0, 62.0), &uf, hex(0xffffff), Align::Left);
@@ -1145,9 +1187,18 @@ impl App {
             dc.cv.fill(R::new(pad, foot_y - 14.0, inner, 1.0), hexa(CALM_INK, 0.08));
         }
         let fy = foot_y + (foot_h - 32.0) / 2.0;
-        dc.cv.fill_circle(pad + 16.0, fy + 16.0, 16.0, accent);
-        let initial: String = self.user.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-        dc.cv.text(&initial, R::new(pad, fy, 32.0, 32.0), &Font::new(fam, 14.0, 600), if dusk { hex(DUSK_GROUND) } else { hex(CALM_PANEL) }, Align::Center);
+        let avr = R::new(pad, fy, 32.0, 32.0);
+        if let Some(ic) = self.avatar_path().and_then(|p| icons::picture(p, dc.px(32.0) as u32, true)) {
+            dc.cv.icon(&ic, avr);
+        } else {
+            dc.cv.fill_circle(pad + 16.0, fy + 16.0, 16.0, accent);
+            let initial: String = self.user.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+            dc.cv.text(&initial, avr, &Font::new(fam, 14.0, 600), if dusk { hex(DUSK_GROUND) } else { hex(CALM_PANEL) }, Align::Center);
+        }
+        if dc.hov(&Hit::Avatar) {
+            dc.cv.stroke_circle(pad + 16.0, fy + 16.0, 17.0, accent, 2.0);
+        }
+        dc.hit(avr, Hit::Avatar);
         dc.cv.text(&self.user, R::new(pad + 42.0, fy, 200.0, 32.0), &Font::new(fam, 13.0, 500), fg, Align::Left);
         let bs = foot_h;
         let pr = R::new(lw - pad - bs, foot_y, bs, bs);

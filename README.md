@@ -37,6 +37,7 @@ This produces `target\release\retro-shell.exe`, a single exe of about 600 KB. It
 - Right-click empty desktop for **View** (Large/Medium/Small icons, Show desktop icons), **Sort by** (Name, Size, Item type, Date modified; sorting forgets dragged positions) and Refresh, then Explorer's desktop menu (New, Paste, Paste shortcut, Undo, Display settings, Personalize, apps' entries), then ours: Settings, Back to Windows and Exit. An item made with New opens straight in the rename box. Right-clicking Start shows only our entries.
 - Keys on a selected icon: **F2** renames, **Delete** moves it to the Recycle Bin, **Shift+Delete** deletes it permanently (both with Windows' usual confirmation, if you have it on).
 - The desktop watches both Desktop folders (yours and Public): files added, removed or renamed by any app appear within a moment.
+- The Start menu shows your Windows account picture. Click it to choose any picture (it's centre-cropped to a square); right-click it to go back to the account picture.
 - Gear icon (tray or launcher): opens Settings, with Theme, Scale, Desktop icon size, Accent and Start with Windows. Settings are saved to `%LOCALAPPDATA%\RetroShell\settings.json`.
 
 ### Multiple monitors

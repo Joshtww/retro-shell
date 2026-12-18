@@ -49,6 +49,8 @@ pub struct Settings {
     pub desk_sort: DeskSort,
     /// Desktop menu > View > Show desktop icons, unticked.
     pub desk_icons_hidden: bool,
+    /// Picture shown in the Start menu; None = the Windows account picture.
+    pub avatar: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,6 +75,7 @@ impl Default for Settings {
             tray_collapsed: false,
             desk_sort: DeskSort::Name,
             desk_icons_hidden: false,
+            avatar: None,
         }
     }
 }
