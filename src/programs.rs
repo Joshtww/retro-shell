@@ -102,6 +102,21 @@ pub fn scan() -> Vec<Program> {
     v
 }
 
+/// Most apps Start holds (what the launchers have room for).
+pub const MAX_PINS: usize = 8;
+
+/// The user's pins (targets, in order) as program indices; missing apps are skipped.
+pub fn resolve_pins(progs: &[Program], saved: &Option<Vec<String>>) -> Vec<usize> {
+    match saved {
+        Some(targets) => targets
+            .iter()
+            .filter_map(|t| progs.iter().position(|p| p.target.eq_ignore_ascii_case(t)))
+            .take(MAX_PINS)
+            .collect(),
+        None => default_pins(progs),
+    }
+}
+
 /// Default pinned set: well-known apps if present, else the first programs.
 pub fn default_pins(progs: &[Program]) -> Vec<usize> {
     let wanted: &[&[&str]] = &[

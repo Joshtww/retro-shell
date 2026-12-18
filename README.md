@@ -28,8 +28,12 @@ This produces `target\release\retro-shell.exe`, a single exe of about 600 KB. It
 - **Ctrl+Win+T** switches between Retro Shell and normal Windows.
 - **Win** (tapped alone) opens or closes our launcher on the monitor under the mouse, instead of the Windows Start menu. Win shortcuts (Win+E, Win+R, Win+D…) still work. With the shell off, Win opens Windows Start as usual. On a monitor with a fullscreen app (a game), Win does nothing. Ctrl+Esc still opens Windows Start. If an elevated (admin) window has focus, Windows may block our hook's mask and open its own Start as well.
 - Taskbar or dock button: click to activate the window. Click the active one to minimize it. Right-click for Minimize/Restore and Close window.
+- When the windows on a monitor don't fit its taskbar or dock, the last slot becomes a **more** button (`»` in Classic, `···` in the docks). It opens a menu of the hidden windows; choosing one activates it. Classic buttons shrink to 110 px before overflowing, so titles stay readable.
 - Start / launcher: type to search, use ↑/↓ and Enter to launch, and Esc to close.
-- Desktop: click to select, double-click to open. Right-click (or right-click Start) opens a menu with Settings, Refresh, Back to Windows and Exit.
+- **Pinned apps:** right-click any app in the launcher (pinned, All Programs, search result or Recent), or a pin in the Calm/Dusk dock: Open, Pin to Start / Unpin from Start, Move up/down (Classic) or left/right (Calm, Dusk), and Reset pinned apps. Start holds up to 8 pins; the docks show the first 4. Pins are saved in `settings.json`; until you change them, a default set is used.
+- Desktop: click to select, double-click to open. **Drag** an icon to any grid slot; dropping it on another icon swaps the two. Positions are saved in `settings.json` and kept across themes.
+- Right-click a desktop icon for Explorer's own menu of that item (Open, Cut, Copy, Delete, Properties, Send to, apps' entries…; Shift+right-click adds extended verbs). The desktop re-reads its folder 1.5 s after a command.
+- Right-click empty desktop (or Start) for Settings, Refresh desktop, Arrange icons by name (forgets dragged positions), Back to Windows and Exit.
 - Gear icon (tray or launcher): opens Settings, with Theme, Scale, Desktop icon size, Accent and Start with Windows. Settings are saved to `%LOCALAPPDATA%\RetroShell\settings.json`.
 
 ### Multiple monitors
@@ -95,6 +99,7 @@ If Explorer drops the space it reserves for our bars (seen now and then after Ct
 | `src/icons.rs` | async icon extraction (worker threads, never on the UI thread) |
 | `src/monitors.rs` | display enumeration (primary first) and window → monitor lookup |
 | `src/fullscreen.rs` | per-monitor fullscreen detection |
+| `src/shellmenu.rs` | Explorer's context menu for a desktop item (IContextMenu, with submenu messages forwarded) |
 | `src/winkey.rs` | low-level keyboard hook: a lone Win tap opens our launcher, Windows Start is masked |
 | `src/tray.rs` | notification area host: owns a `Shell_TrayWnd`, forwards to Explorer, sends clicks to apps |
 | `src/tasks.rs` | Alt-Tab-style window list with WinEvent hooks |
@@ -102,5 +107,5 @@ If Explorer drops the space it reserves for our bars (seen now and then after Ct
 
 ## Known gaps (Stage 2)
 
-- **Desktop:** icons can't be dragged or rearranged, there is no file context menu, and the desktop doesn't watch the folder (use Refresh).
-- **Launcher:** the pinned apps are a fixed default set and can't be edited yet.
+- **Desktop:** the desktop doesn't watch its folder (files added by other apps appear after Refresh), there is no menu for empty space beyond ours (New, Paste), and Rename from an icon's menu does nothing (Explorer renames in place, which our desktop can't host).
+- **Launcher:** pins can't be reordered by dragging (use the menu).

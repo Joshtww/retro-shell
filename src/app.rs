@@ -30,6 +30,7 @@ use crate::monitors::{self, Mon};
 use crate::programs::{self, DesktopItem, Program};
 use crate::safety;
 use crate::settings::{self, IconSize, Settings, ThemeKind};
+use crate::shellmenu;
 use crate::tasks::{self, Task};
 use crate::tray;
 use crate::winkey;
@@ -44,6 +45,8 @@ const TIMER_CLOCK: usize = 1;
 const TIMER_ICONS: usize = 2;
 const TIMER_PLACE: usize = 3;
 const TIMER_RELAYOUT: usize = 4;
+/// Re-scan the desktop folder (after a context-menu command such as Delete).
+const TIMER_DESK: usize = 9;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
@@ -108,6 +111,42 @@ pub enum Hit {
     Autostart(bool),
     Tray(u64),
     TrayMore,
+    /// Overflow button of the task area on a monitor.
+    TaskMore(usize),
+}
+
+/// Desktop icon grid of the primary monitor as last drawn (logical px).
+#[derive(Clone, Copy, Default)]
+pub struct DeskGrid {
+    pub x0: f32,
+    pub y0: f32,
+    /// Column and row pitch.
+    pub cw: f32,
+    pub ch: f32,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl DeskGrid {
+    pub fn slot_at(&self, lx: f32, ly: f32) -> (usize, usize) {
+        let c = ((lx - self.x0) / self.cw).floor().max(0.0) as usize;
+        let r = ((ly - self.y0) / self.ch).floor().max(0.0) as usize;
+        (c.min(self.cols.saturating_sub(1)), r.min(self.rows.saturating_sub(1)))
+    }
+    pub fn origin(&self, s: (usize, usize)) -> (f32, f32) {
+        (self.x0 + s.0 as f32 * self.cw, self.y0 + s.1 as f32 * self.ch)
+    }
+}
+
+/// A desktop icon being pressed / dragged.
+pub struct Drag {
+    pub idx: usize,
+    /// Where the button went down (client px).
+    pub start: (i32, i32),
+    /// Cursor now (logical px).
+    pub at: (f32, f32),
+    /// Moved far enough to be a drag.
+    pub active: bool,
 }
 
 pub struct Surf {
@@ -149,6 +188,13 @@ pub enum Cmd {
     TrayEvent(u64, tray::Ev, i32, i32),
     TrayTip(Option<(String, RECT, bool, usize)>),
     TrayOverflow(i32, i32),
+    /// Pin menu of program .0 at screen x/y, owned by window .3 (the launcher
+    /// must own it, or it would lose activation and close).
+    PinMenu(usize, i32, i32, HWND),
+    /// Explorer's context menu of desktop item .0 at screen x/y.
+    DeskMenu(usize, i32, i32),
+    /// Windows on monitor .0 that did not fit in its bar, as a menu.
+    TaskOverflow(usize, i32, i32),
 }
 
 pub struct App {
@@ -183,6 +229,8 @@ pub struct App {
     pub pins: Vec<usize>,
     pub desk_items: Vec<DesktopItem>,
     pub desk_sel: Option<usize>,
+    pub desk_grid: Cell<DeskGrid>,
+    pub drag: Option<Drag>,
     pub query: String,
     pub results: Vec<usize>,
     pub all_programs: bool,
@@ -197,6 +245,8 @@ pub struct App {
     pub minute: u16,
     /// How many tray icons the primary bar could show (rest go to the overflow menu).
     pub tray_shown: Cell<usize>,
+    /// How many of a monitor's tasks its bar shows (rest go to the overflow menu).
+    pub task_shown: RefCell<HashMap<usize, usize>>,
     pub user: String,
 }
 
@@ -461,6 +511,8 @@ pub fn run() -> i32 {
         pins: vec![],
         desk_items: programs::desktop_items(),
         desk_sel: None,
+        desk_grid: Cell::new(DeskGrid::default()),
+        drag: None,
         query: String::new(),
         results: vec![],
         all_programs: false,
@@ -474,6 +526,7 @@ pub fn run() -> i32 {
         registered: Default::default(),
         minute: st.wMinute,
         tray_shown: Cell::new(0),
+        task_shown: RefCell::new(HashMap::new()),
         user: std::env::var("USERNAME").unwrap_or_else(|_| "User".into()),
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
@@ -639,6 +692,18 @@ fn run_cmd(c: Cmd) {
         Cmd::TrayTip(Some((text, r, below, mon))) => show_tip(&text, r, below, mon),
         Cmd::TrayTip(None) => hide_tip(),
         Cmd::TrayOverflow(x, y) => tray_overflow(x, y),
+        Cmd::TaskOverflow(m, x, y) => task_overflow(m, x, y),
+        Cmd::PinMenu(p, x, y, owner) => pin_menu(p, x, y, owner),
+        Cmd::DeskMenu(i, x, y) => {
+            let Some((ctrl, name)) = with_app(|a| (a.ctrl, a.desk_items.get(i).map(|d| d.icon_src.clone()))) else { return };
+            let Some(name) = name else { return };
+            if let Some(verb) = shellmenu::show(ctrl, &name, x, y) {
+                safety::log(&format!("desktop menu: '{verb}' on {name}"));
+                unsafe {
+                    SetTimer(Some(ctrl), TIMER_DESK, 1500, None);
+                }
+            }
+        }
         Cmd::Relayout => relayout(),
         Cmd::PlaceBars => place_bars(),
         Cmd::ToggleShell => toggle_shell(),
@@ -1019,6 +1084,10 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn popup(items: &[(u32, &str)], x: i32, y: i32) -> u32 {
     let Some(owner) = with_app(|a| a.ctrl) else { return 0 };
+    popup_on(owner, items, x, y)
+}
+
+fn popup_on(owner: HWND, items: &[(u32, &str)], x: i32, y: i32) -> u32 {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return 0 };
         for (id, text) in items {
@@ -1095,6 +1164,91 @@ fn hide_tip() {
     }
 }
 
+/// Open / pin / unpin / reorder one program.
+fn pin_menu(p: usize, x: i32, y: i32, owner: HWND) {
+    let Some((pos, n, list)) = with_app(|a| (a.pins.iter().position(|&q| q == p), a.pins.len(), a.settings.theme == ThemeKind::Classic))
+    else {
+        return;
+    };
+    // Classic lists pins top to bottom; Calm and Dusk lay them out in a grid
+    let (earlier, later) = if list { ("Move up", "Move down") } else { ("Move left", "Move right") };
+    let mut items: Vec<(u32, &str)> = vec![(1, "Open"), (0, "")];
+    match pos {
+        Some(i) => {
+            items.push((2, "Unpin from Start"));
+            if i > 0 {
+                items.push((3, earlier));
+            }
+            if i + 1 < n {
+                items.push((4, later));
+            }
+        }
+        None if n < programs::MAX_PINS => items.push((5, "Pin to Start")),
+        None => items.push((6, "Start is full: unpin an app first")),
+    }
+    items.push((0, ""));
+    items.push((7, "Reset pinned apps"));
+    let r = popup_on(owner, &items, x, y);
+    if r == 1 {
+        let cmds = with_app(|a| a.launch_prog(p)).unwrap_or_default();
+        for c in cmds {
+            run_cmd(c);
+        }
+        return;
+    }
+    if !(2..=7).contains(&r) || r == 6 {
+        return;
+    }
+    with_app(|a| {
+        match (r, pos) {
+            (2, Some(i)) => {
+                a.pins.remove(i);
+            }
+            (3, Some(i)) => a.pins.swap(i, i - 1),
+            (4, Some(i)) => a.pins.swap(i, i + 1),
+            (5, None) => a.pins.push(p),
+            (7, _) => {
+                a.settings.pins = None;
+                a.pins = programs::default_pins(&a.programs);
+                a.settings.save();
+                return;
+            }
+            _ => return,
+        }
+        a.settings.pins = Some(a.pins.iter().filter_map(|&i| a.programs.get(i).map(|q| q.target.clone())).collect());
+        a.settings.save();
+    });
+    redraw_all();
+}
+
+/// Windows that did not fit in a bar, as a menu; choosing one activates it.
+fn task_overflow(mon: usize, x: i32, y: i32) {
+    let Some(rest) = with_app(|a| {
+        let skip = a.task_shown.borrow().get(&mon).copied().unwrap_or(0);
+        a.tasks_on(mon).into_iter().skip(skip).map(|t| (t.hwnd, t.title.clone())).collect::<Vec<_>>()
+    }) else {
+        return;
+    };
+    if rest.is_empty() {
+        return;
+    }
+    let names: Vec<String> = rest
+        .iter()
+        .map(|(_, t)| {
+            let t: String = t.chars().take(60).collect();
+            // '&' would be taken as a menu accelerator
+            if t.is_empty() { "(untitled)".to_string() } else { t.replace('&', "&&") }
+        })
+        .collect();
+    let items: Vec<(u32, &str)> = names.iter().enumerate().map(|(i, n)| (i as u32 + 1, n.as_str())).collect();
+    let r = popup(&items, x, y);
+    if r >= 1 {
+        if let Some((h, _)) = rest.get(r as usize - 1) {
+            run_cmd(Cmd::TaskClick(*h));
+        }
+    }
+}
+
 /// Icons that did not fit in the bar, as a menu; choosing one left-clicks it.
 fn tray_overflow(x: i32, y: i32) {
     let skip = with_app(|a| a.tray_shown.get()).unwrap_or(0);
@@ -1122,6 +1276,7 @@ fn shell_menu(x: i32, y: i32) {
     let items = [
         (1, "Retro Shell settings…"),
         (2, "Refresh desktop"),
+        (5, "Arrange icons by name"),
         (0, ""),
         (3, "Back to Windows (Ctrl+Win+T)"),
         (4, "Exit Retro Shell"),
@@ -1134,6 +1289,13 @@ fn shell_menu(x: i32, y: i32) {
         }
         3 => run_cmd(Cmd::ToggleShell),
         4 => run_cmd(Cmd::Exit),
+        5 => {
+            with_app(|a| {
+                a.settings.desk_pos.clear();
+                a.settings.save();
+            });
+            redraw_all();
+        }
         _ => {}
     }
 }
@@ -1380,6 +1542,31 @@ impl App {
         self.surfs.get(&h).map(|s| s.kind)
     }
 
+    /// Drop a dragged desktop icon on the slot under the cursor. Every icon is
+    /// pinned where it is now (so nothing else moves); an icon already in the
+    /// target slot swaps places with the dragged one.
+    fn drop_icon(&mut self, d: Drag) {
+        let g = self.desk_grid.get();
+        if g.rows == 0 || d.idx >= self.desk_items.len() {
+            return;
+        }
+        let slots = self.desk_slots(&g);
+        let from = slots[d.idx];
+        let to = g.slot_at(d.at.0, d.at.1);
+        if to == from {
+            return;
+        }
+        let as_u = |s: (usize, usize)| (s.0 as u32, s.1 as u32);
+        let mut pos: HashMap<String, (u32, u32)> =
+            self.desk_items.iter().zip(&slots).map(|(it, s)| (it.target.clone(), as_u(*s))).collect();
+        if let Some(j) = slots.iter().position(|s| *s == to) {
+            pos.insert(self.desk_items[j].target.clone(), as_u(from));
+        }
+        pos.insert(self.desk_items[d.idx].target.clone(), as_u(to));
+        self.settings.desk_pos = pos;
+        self.settings.save();
+    }
+
     fn screen_pt(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
         let mut p = POINT { x, y };
         unsafe {
@@ -1423,6 +1610,7 @@ impl App {
             Hit::Task(h) => cmds.push(Cmd::TaskClick(h)),
             Hit::Tray(id) => cmds.push(Cmd::TrayEvent(id, tray::Ev::LUp, sx, sy)),
             Hit::TrayMore => cmds.push(Cmd::TrayOverflow(sx, sy)),
+            Hit::TaskMore(m) => cmds.push(Cmd::TaskOverflow(m, sx, sy)),
             Hit::Pin(i) | Hit::Prog(i) => cmds.extend(self.launch_prog(i)),
             Hit::Recent(i) => {
                 if let Some(r) = self.settings.recent.get(i) {
@@ -1582,6 +1770,14 @@ impl App {
                     }
                     return (Some(LRESULT(0)), vec![Cmd::RedrawAll]);
                 }
+                if id == TIMER_DESK {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), id);
+                    }
+                    self.desk_items = programs::desktop_items();
+                    self.desk_sel = None;
+                    return (Some(LRESULT(0)), vec![Cmd::RedrawAll]);
+                }
                 if id == tasks::TIMER_TASKS {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), id);
@@ -1666,7 +1862,7 @@ impl App {
             }
             WM_PROGRAMS => {
                 if let Some(p) = PROGRAMS.lock().unwrap().take() {
-                    self.pins = programs::default_pins(&p);
+                    self.pins = programs::resolve_pins(&p, &self.settings.pins);
                     self.programs = p;
                     self.update_results();
                 }
@@ -1717,6 +1913,29 @@ impl App {
                 }
                 (Some(LRESULT(0)), vec![])
             }
+            WM_MOUSEMOVE if self.drag.is_some() && kind == Kind::Desktop => {
+                let sc = self.surfs.get(&h).map(|s| self.mon_scale(s.mon)).unwrap_or(1.0);
+                if let Some(d) = self.drag.as_mut() {
+                    d.at = (x as f32 / sc, y as f32 / sc);
+                    if !d.active && ((x - d.start.0).abs() > 4 || (y - d.start.1).abs() > 4) {
+                        d.active = true;
+                    }
+                    if d.active {
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                }
+                (Some(LRESULT(0)), vec![])
+            }
+            WM_CAPTURECHANGED if self.drag.is_some() => {
+                // capture taken away (Alt+Tab, a menu...): cancel the drag
+                self.drag = None;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                (Some(LRESULT(0)), vec![])
+            }
             WM_MOUSEMOVE => {
                 let hit = self.hit_at(h, x, y);
                 let prev = self.surfs.get(&h).and_then(|s| s.hover.clone());
@@ -1759,6 +1978,11 @@ impl App {
                     }
                     Some(Hit::DeskIcon(i)) => {
                         self.desk_sel = Some(i);
+                        let sc = self.surfs.get(&h).map(|s| self.mon_scale(s.mon)).unwrap_or(1.0);
+                        self.drag = Some(Drag { idx: i, start: (x, y), at: (x as f32 / sc, y as f32 / sc), active: false });
+                        unsafe {
+                            SetCapture(hwnd);
+                        }
                         vec![Cmd::HideLauncher, Cmd::RedrawAll]
                     }
                     Some(Hit::Background) | None if kind == Kind::Desktop => {
@@ -1768,6 +1992,16 @@ impl App {
                     _ => vec![],
                 };
                 (Some(LRESULT(0)), cmds)
+            }
+            WM_LBUTTONUP if self.drag.is_some() => {
+                let d = self.drag.take();
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if let Some(d) = d.filter(|d| d.active) {
+                    self.drop_icon(d);
+                }
+                (Some(LRESULT(0)), vec![Cmd::RedrawAll])
             }
             WM_LBUTTONUP => {
                 let cmds = match self.hit_at(h, x, y) {
@@ -1798,7 +2032,26 @@ impl App {
             }
             WM_RBUTTONUP => {
                 let hit = self.hit_at(h, x, y).unwrap_or(Hit::Background);
-                let hit = if kind == Kind::Desktop && matches!(hit, Hit::DeskIcon(_)) { Hit::Background } else { hit };
+                if let (Kind::Desktop, Hit::DeskIcon(i)) = (kind, &hit) {
+                    self.desk_sel = Some(*i);
+                    let (sx, sy) = Self::screen_pt(hwnd, x, y);
+                    return (Some(LRESULT(0)), vec![Cmd::HideLauncher, Cmd::RedrawAll, Cmd::DeskMenu(*i, sx, sy)]);
+                }
+                if kind == Kind::Launcher || matches!(kind, Kind::Bar(_)) {
+                    let prog = match &hit {
+                        Hit::Pin(i) | Hit::Prog(i) => Some(*i),
+                        Hit::Recent(i) => self.settings.recent.get(*i).and_then(|r| {
+                            self.programs.iter().position(|p| p.target.eq_ignore_ascii_case(&r.target))
+                        }),
+                        _ => None,
+                    };
+                    if let Some(p) = prog {
+                        let (sx, sy) = Self::screen_pt(hwnd, x, y);
+                        // from a bar: the controller owns the menu (bars never activate)
+                        let owner = if kind == Kind::Launcher { hwnd } else { self.ctrl };
+                        return (Some(LRESULT(0)), vec![Cmd::PinMenu(p, sx, sy, owner)]);
+                    }
+                }
                 if kind == Kind::Launcher || kind == Kind::Settings {
                     return (Some(LRESULT(0)), vec![]);
                 }
@@ -1845,6 +2098,10 @@ static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let tbc = *TASKBAR_CREATED.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+    // Explorer context menus fill their submenus through the owner window.
+    if let Some(r) = shellmenu::handle_menu_msg(msg, wp, lp) {
+        return r;
+    }
     unsafe {
         match msg {
             WM_ERASEBKGND => return LRESULT(1),

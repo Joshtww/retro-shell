@@ -29,6 +29,11 @@ pub struct Settings {
     pub start_with_windows: bool,
     /// Recently launched apps (most recent first).
     pub recent: Vec<RecentItem>,
+    /// Desktop icon grid slots (column, row) by item target, set by dragging.
+    /// Items without one flow into the free slots, column by column.
+    pub desk_pos: std::collections::HashMap<String, (u32, u32)>,
+    /// Pinned apps (program targets) in order; None = the built-in default set.
+    pub pins: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -48,6 +53,8 @@ impl Default for Settings {
             accent_dusk: 0,
             start_with_windows: false,
             recent: Vec::new(),
+            desk_pos: Default::default(),
+            pins: None,
         }
     }
 }

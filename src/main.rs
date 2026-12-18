@@ -9,6 +9,7 @@ mod monitors;
 mod programs;
 mod safety;
 mod settings;
+mod shellmenu;
 mod tasks;
 mod theme;
 mod tray;

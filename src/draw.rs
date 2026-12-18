@@ -5,7 +5,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
-use crate::app::{launcher_size, App, Hit, Role};
+use crate::app::{launcher_size, App, DeskGrid, Hit, Role};
 use crate::gfx::*;
 use crate::icons;
 use crate::settings::{IconSize, ThemeKind};
@@ -268,38 +268,100 @@ impl App {
             ThemeKind::Dusk => (100.0, 56.0, lh - 16.0),
         };
         let rows = (((ymax - y0) / cell_h).floor() as usize).max(1);
-        let font = Font::new(fam, 12.0, 400);
+        // right edge icons may use (Dusk keeps clear of its calendar)
+        let xmax = match t {
+            ThemeKind::Classic => lw - 20.0,
+            ThemeKind::Calm => lw - 50.0,
+            ThemeKind::Dusk => lw - 40.0 - 280.0 - 24.0,
+        };
+        let cols = (((xmax - x0 + 6.0) / (cell_w + 6.0)).floor() as usize).max(1);
+        let g = DeskGrid { x0, y0, cw: cell_w + 6.0, ch: cell_h, rows, cols };
+        self.desk_grid.set(g);
+        let slots = self.desk_slots(&g);
+        let drag = self.drag.as_ref().filter(|d| d.active && d.idx < self.desk_items.len());
         for (i, it) in self.desk_items.iter().enumerate() {
-            let (col, row) = (i / rows, i % rows);
-            let x = x0 + col as f32 * (cell_w + 6.0);
-            let y = y0 + row as f32 * cell_h;
+            let (x, y) = g.origin(slots[i]);
             let cell = R::new(x, y, cell_w, ip + 6.0 + 32.0 + 4.0);
+            dc.hit(cell, Hit::DeskIcon(i));
+            if drag.is_some_and(|d| d.idx == i) {
+                continue; // drawn under the cursor below
+            }
             let sel = self.desk_sel == Some(i);
             let hov = dc.hov(&Hit::DeskIcon(i));
-            if sel || hov {
-                let a = if sel { 1.0 } else { 0.55 };
-                match t {
-                    ThemeKind::Classic => dc.cv.fill_rr(cell, 3.0, hexa(0x316ac5, 0.55 * a)),
-                    ThemeKind::Calm => dc.cv.fill_rr(cell, 10.0, hexa(CALM_INK, 0.10 * a)),
-                    ThemeKind::Dusk => dc.cv.fill_rr(cell, 10.0, hexa(0xffffff, 0.12 * a)),
+            self.draw_desk_item(dc, it, x, y, cell_w, ip, if sel { 1.0 } else if hov { 0.55 } else { 0.0 });
+        }
+        if let Some(d) = drag {
+            // target slot outline, then the icon itself following the cursor
+            let (tx, ty) = g.origin(g.slot_at(d.at.0, d.at.1));
+            let outline = match t {
+                ThemeKind::Classic => hexa(0xffffff, 0.7),
+                ThemeKind::Calm => hexa(CALM_INK, 0.35),
+                ThemeKind::Dusk => hexa(0xffffff, 0.45),
+            };
+            dc.cv.stroke_rr(R::new(tx, ty, cell_w, ip + 6.0 + 32.0 + 4.0), 6.0, outline, 1.5);
+            let it = &self.desk_items[d.idx];
+            self.draw_desk_item(dc, it, d.at.0 - cell_w / 2.0, d.at.1 - ip / 2.0 - 4.0, cell_w, ip, 1.0);
+        }
+    }
+
+    /// The grid slot of every desktop item. Items with a saved
+    /// slot (inside the grid, not taken) keep it; the rest flow column by
+    /// column into the free slots.
+    pub fn desk_slots(&self, g: &DeskGrid) -> Vec<(usize, usize)> {
+        let n = self.desk_items.len();
+        let mut used = std::collections::HashSet::new();
+        let mut out: Vec<Option<(usize, usize)>> = vec![None; n];
+        for (i, it) in self.desk_items.iter().enumerate() {
+            if let Some(&(c, r)) = self.settings.desk_pos.get(&it.target) {
+                let s = (c as usize, r as usize);
+                if s.0 < g.cols && s.1 < g.rows && used.insert(s) {
+                    out[i] = Some(s);
                 }
             }
-            if let Some(ic) = self.icon_for(&it.icon_src, dc, ip) {
-                dc.cv.icon(&ic, R::new(x + (cell_w - ip) / 2.0, y + 4.0, ip, ip));
+        }
+        let rows = g.rows.max(1);
+        let mut k = 0;
+        for o in out.iter_mut().filter(|o| o.is_none()) {
+            loop {
+                let s = (k / rows, k % rows);
+                k += 1;
+                if used.insert(s) {
+                    *o = Some(s);
+                    break;
+                }
             }
-            let lr = R::new(x + 2.0, y + ip + 8.0, cell_w - 4.0, 32.0);
+        }
+        out.into_iter().map(|o| o.unwrap_or((0, 0))).collect()
+    }
+
+    /// One desktop icon with its label; `hl` = highlight strength (0 = none).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_desk_item(&self, dc: &mut Dc, it: &crate::programs::DesktopItem, x: f32, y: f32, cell_w: f32, ip: f32, hl: f32) {
+        let t = self.settings.theme;
+        let fam = font_family(t);
+        let font = Font::new(fam, 12.0, 400);
+        let cell = R::new(x, y, cell_w, ip + 6.0 + 32.0 + 4.0);
+        if hl > 0.0 {
             match t {
-                ThemeKind::Classic => {
-                    dc.cv.text_wrap(&it.name, R::new(lr.x + 1.0, lr.y + 1.0, lr.w, lr.h), &font, hexa(0x000000, 0.9), Align::Center);
-                    dc.cv.text_wrap(&it.name, lr, &font, hex(0xffffff), Align::Center);
-                }
-                ThemeKind::Calm => dc.cv.text_wrap(&it.name, lr, &Font::new(fam, 12.0, 500), hex(CALM_INK), Align::Center),
-                ThemeKind::Dusk => {
-                    dc.cv.text_wrap(&it.name, R::new(lr.x, lr.y + 1.0, lr.w, lr.h), &font, hexa(0x000000, 0.6), Align::Center);
-                    dc.cv.text_wrap(&it.name, lr, &font, hex(DUSK_TEXT), Align::Center);
-                }
+                ThemeKind::Classic => dc.cv.fill_rr(cell, 3.0, hexa(0x316ac5, 0.55 * hl)),
+                ThemeKind::Calm => dc.cv.fill_rr(cell, 10.0, hexa(CALM_INK, 0.10 * hl)),
+                ThemeKind::Dusk => dc.cv.fill_rr(cell, 10.0, hexa(0xffffff, 0.12 * hl)),
             }
-            dc.hit(cell, Hit::DeskIcon(i));
+        }
+        if let Some(ic) = self.icon_for(&it.icon_src, dc, ip) {
+            dc.cv.icon(&ic, R::new(x + (cell_w - ip) / 2.0, y + 4.0, ip, ip));
+        }
+        let lr = R::new(x + 2.0, y + ip + 8.0, cell_w - 4.0, 32.0);
+        match t {
+            ThemeKind::Classic => {
+                dc.cv.text_wrap(&it.name, R::new(lr.x + 1.0, lr.y + 1.0, lr.w, lr.h), &font, hexa(0x000000, 0.9), Align::Center);
+                dc.cv.text_wrap(&it.name, lr, &font, hex(0xffffff), Align::Center);
+            }
+            ThemeKind::Calm => dc.cv.text_wrap(&it.name, lr, &Font::new(fam, 12.0, 500), hex(CALM_INK), Align::Center),
+            ThemeKind::Dusk => {
+                dc.cv.text_wrap(&it.name, R::new(lr.x, lr.y + 1.0, lr.w, lr.h), &font, hexa(0x000000, 0.6), Align::Center);
+                dc.cv.text_wrap(&it.name, lr, &font, hex(DUSK_TEXT), Align::Center);
+            }
         }
     }
 
@@ -487,14 +549,26 @@ impl App {
         let x0 = 110.0;
         let avail = tr.x - 6.0 - x0;
         let n = tasks.len();
-        if n > 0 {
-            let gap = 4.0;
-            let bw = ((avail - gap * (n as f32 - 1.0)) / n as f32).min(170.0).max(28.0);
-            for (i, tk) in tasks.iter().enumerate() {
+        let gap = 4.0;
+        let (k, more) = fit(n, avail, CLASSIC_MIN_BTN + gap, 24.0 + gap);
+        self.task_shown.borrow_mut().insert(dc.mon, k);
+        if let Some(mx) = more {
+            let r = R::new(x0 + mx, (lh - 30.0) / 2.0, 24.0, 30.0);
+            let (a, b) = if dc.hov(&Hit::TaskMore(dc.mon)) { (0x6aaaf8, 0x3d7fea) } else { (0x4d95f2, 0x2f6fe0) };
+            dc.cv.vgrad(r, 3.0, &[(0.0, hex(a)), (1.0, hex(b))]);
+            dc.cv.stroke_rr(r, 3.0, hexa(0xffffff, 0.25), 1.0);
+            let (cx, cy) = (r.x + 12.0, r.y + 15.0);
+            for dx in [-4.0, 1.0] {
+                dc.cv.line(cx + dx - 2.0, cy - 4.0, cx + dx + 2.0, cy, hex(0xffffff), 1.6);
+                dc.cv.line(cx + dx + 2.0, cy, cx + dx - 2.0, cy + 4.0, hex(0xffffff), 1.6);
+            }
+            dc.hit(r, Hit::TaskMore(dc.mon));
+        }
+        if k > 0 {
+            let room = more.map(|m| m - gap).unwrap_or(avail);
+            let bw = ((room - gap * (k as f32 - 1.0)) / k as f32).min(170.0).max(CLASSIC_MIN_BTN);
+            for (i, tk) in tasks.iter().take(k).enumerate() {
                 let x = x0 + i as f32 * (bw + gap);
-                if x + bw > tr.x {
-                    break;
-                }
                 let r = R::new(x, (lh - 30.0) / 2.0, bw, 30.0);
                 let active = self.is_fg(tk.hwnd);
                 let hov = dc.hov(&Hit::Task(tk.hwnd));
@@ -536,10 +610,12 @@ impl App {
         if n_run > 0 && !pins.is_empty() {
             w += 9.0 + gap;
         }
-        w += n_run as f32 * (item + gap);
+        let max_w = (lw - 2.0 * 220.0).max(200.0);
+        let (shown, more) = fit(n_run, max_w - (w - gap + 10.0) - gap, item + gap, item + gap);
+        self.task_shown.borrow_mut().insert(dc.mon, shown);
+        w += (shown + more.is_some() as usize) as f32 * (item + gap);
         w = w - gap + 10.0;
-        let max_w = lw - 2.0 * 220.0;
-        let w = w.min(max_w.max(200.0));
+        let w = w.min(max_w);
         let dock = R::new((lw - w) / 2.0, lh - 20.0 - 64.0, w, 64.0);
         for (d, a) in [(10.0, 0.035), (5.0, 0.05), (2.0, 0.06)] {
             dc.cv.fill_rr(R::new(dock.x - d * 0.3, dock.y + d * 0.6, dock.w + d * 0.6, dock.h + d * 0.4), 20.0 + d * 0.3, hexa(CALM_INK, a));
@@ -575,7 +651,7 @@ impl App {
             dc.cv.fill(R::new(x + 4.0, dock.y + 18.0, 1.0, 28.0), hexa(CALM_INK, 0.12));
             x += 9.0 + gap;
         }
-        for tk in &tasks {
+        for tk in tasks.iter().take(shown) {
             let r = R::new(x, iy, item, item);
             let active = self.is_fg(tk.hwnd);
             if active {
@@ -587,6 +663,16 @@ impl App {
             dc.cv.fill_circle(r.x + item / 2.0, r.y + item - 5.0, 2.0, accent);
             dc.hit(r, Hit::Task(tk.hwnd));
             x += item + gap;
+        }
+        if more.is_some() {
+            let r = R::new(x, iy, item, item);
+            if dc.hov(&Hit::TaskMore(dc.mon)) {
+                dc.cv.fill_rr(r, 12.0, hexa(CALM_INK, 0.06));
+            }
+            for d in [-8.0, 0.0, 8.0] {
+                dc.cv.fill_circle(r.x + item / 2.0 + d, r.y + item / 2.0 - 2.0, 2.4, ink);
+            }
+            dc.hit(r, Hit::TaskMore(dc.mon));
         }
         dc.cv.unclip();
 
@@ -648,7 +734,9 @@ impl App {
         if n_run > 0 && !pins.is_empty() {
             hgt += 9.0 + gap;
         }
-        hgt += n_run as f32 * (item + gap) - gap + 10.0;
+        let (shown, more) = fit(n_run, (lh - 24.0) - (hgt - gap + 10.0) - gap, item + gap, item + gap);
+        self.task_shown.borrow_mut().insert(dc.mon, shown);
+        hgt += (shown + more.is_some() as usize) as f32 * (item + gap) - gap + 10.0;
         let hgt = hgt.min(lh - 24.0);
         let dock = R::new(16.0, ((lh - hgt) / 2.0).max(12.0), 64.0, hgt);
         dc.cv.fill_rr(dock, 22.0, hexa(0x1e2438, 0.7));
@@ -682,7 +770,7 @@ impl App {
             dc.cv.fill(R::new(dock.x + 18.0, y + 4.0, 28.0, 1.0), hexa(0xffffff, 0.12));
             y += 9.0 + gap;
         }
-        for tk in &tasks {
+        for tk in tasks.iter().take(shown) {
             let r = R::new(ix, y, item, item);
             let active = self.is_fg(tk.hwnd);
             if active {
@@ -697,6 +785,16 @@ impl App {
             self.draw_task_icon(dc, tk.hwnd, R::new(r.x + 12.0, r.y + 12.0, 24.0, 24.0));
             dc.hit(r, Hit::Task(tk.hwnd));
             y += item + gap;
+        }
+        if more.is_some() {
+            let r = R::new(ix, y, item, item);
+            if dc.hov(&Hit::TaskMore(dc.mon)) {
+                dc.cv.fill_rr(r, 16.0, hexa(0xffffff, 0.07));
+            }
+            for d in [-8.0, 0.0, 8.0] {
+                dc.cv.fill_circle(r.x + item / 2.0 + d, r.y + item / 2.0, 2.4, hex(DUSK_TEXT));
+            }
+            dc.hit(r, Hit::TaskMore(dc.mon));
         }
         dc.cv.unclip();
     }
@@ -1128,4 +1226,19 @@ impl App {
         dc.cv.text("Exit shell", er, &cf, hex(0xffffff), Align::Center);
         dc.hit(er, Hit::ExitShell);
     }
+}
+
+/// Narrowest Classic task button (title still readable); more go to the overflow menu.
+const CLASSIC_MIN_BTN: f32 = 110.0;
+
+/// How many of `n` items of `step` fit in `avail`. When not all do, room is
+/// kept for a "more" button of `more_step`: returns (shown, Some(offset of
+/// the more button from the start of the area)).
+fn fit(n: usize, avail: f32, step: f32, more_step: f32) -> (usize, Option<f32>) {
+    if n as f32 * step <= avail + 0.5 {
+        return (n, None);
+    }
+    let k = ((avail - more_step).max(0.0) / step).floor() as usize;
+    let k = k.min(n);
+    (k, Some(k as f32 * step))
 }
