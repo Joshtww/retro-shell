@@ -112,7 +112,7 @@ pub fn explorer_tray() -> Option<HWND> {
 
 /// Start hosting (shell turned on). `notify` gets WM_ICONS_READY on changes.
 pub fn start(notify: HWND) {
-    if HOST.get() != 0 {
+    if HOST.get() != 0 || std::env::var_os("RS_NO_TRAY").is_some() {
         return;
     }
     NOTIFY.set(notify.0 as isize);

@@ -26,6 +26,7 @@ This produces `target\release\retro-shell.exe`, a single exe of about 600 KB. It
 ### Hotkeys and mouse
 
 - **Ctrl+Win+T** switches between Retro Shell and normal Windows.
+- **Win** (tapped alone) opens or closes our launcher on the monitor under the mouse, instead of the Windows Start menu. Win shortcuts (Win+E, Win+R, Win+D…) still work. With the shell off, Win opens Windows Start as usual. On a monitor with a fullscreen app (a game), Win does nothing. Ctrl+Esc still opens Windows Start. If an elevated (admin) window has focus, Windows may block our hook's mask and open its own Start as well.
 - Taskbar or dock button: click to activate the window. Click the active one to minimize it. Right-click for Minimize/Restore and Close window.
 - Start / launcher: type to search, use ↑/↓ and Enter to launch, and Esc to close.
 - Desktop: click to select, double-click to open. Right-click (or right-click Start) opens a menu with Settings, Refresh, Back to Windows and Exit.
@@ -74,7 +75,9 @@ If the taskbar is ever missing, run this:
 
 If you can't run it, fix it by hand. Press **Win+R**, run `explorer.exe`, open **Settings → Personalization → Taskbar → Taskbar behaviors** and untick **Automatically hide the taskbar**. If needed, restart Explorer from Task Manager.
 
-How it hides the taskbar: it sets the taskbar's AppBar state to auto-hide, which frees the work area, and hides `Shell_TrayWnd` and `Shell_SecondaryTrayWnd`. The original state is kept in `%LOCALAPPDATA%\RetroShell\restore-state.txt` until it is restored. A log is written to `%LOCALAPPDATA%\RetroShell\retro-shell.log`. Set `RS_TRACE=1` to trace every message. `RS_KEEP_TIP=1` keeps tray tooltips open (a test aid for synthetic hovers).
+How it hides the taskbar: it sets the taskbar's AppBar state to auto-hide, which frees the work area, and hides `Shell_TrayWnd` and `Shell_SecondaryTrayWnd`. The original state is kept in `%LOCALAPPDATA%\RetroShell\restore-state.txt` until it is restored. A log is written to `%LOCALAPPDATA%\RetroShell\retro-shell.log`. Set `RS_TRACE=1` to trace every message. `RS_KEEP_TIP=1` keeps tray tooltips open (a test aid for synthetic hovers). `RS_WINKEY_TEST=1` lets injected Win presses open the launcher (a test aid; real presses always work). `RS_NO_TRAY=1` starts without the tray host.
+
+If Explorer drops the space it reserves for our bars (seen now and then after Ctrl+Win+T), the shell notices within about a second and registers fresh bars, up to 3 tries in a row.
 
 ## Code map
 
@@ -88,6 +91,7 @@ How it hides the taskbar: it sets the taskbar's AppBar state to auto-hide, which
 | `src/icons.rs` | async icon extraction (worker threads, never on the UI thread) |
 | `src/monitors.rs` | display enumeration (primary first) and window → monitor lookup |
 | `src/fullscreen.rs` | per-monitor fullscreen detection |
+| `src/winkey.rs` | low-level keyboard hook: a lone Win tap opens our launcher, Windows Start is masked |
 | `src/tray.rs` | notification area host: owns a `Shell_TrayWnd`, forwards to Explorer, sends clicks to apps |
 | `src/tasks.rs` | Alt-Tab-style window list with WinEvent hooks |
 | `src/programs.rs` | Start Menu and AppsFolder scan, search, launching, desktop items |

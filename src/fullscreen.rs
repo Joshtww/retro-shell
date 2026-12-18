@@ -30,6 +30,9 @@ fn class_of(h: HWND) -> String {
 
 struct Cand {
     rect: RECT,
+    /// A normal maximized window (title bar): never fullscreen, even when the
+    /// work area is briefly the whole monitor (bars being re-registered).
+    maximized: bool,
     task: bool,
     topmost: bool,
 }
@@ -56,7 +59,9 @@ fn candidate(h: HWND, me: u32) -> Option<Cand> {
         if GetWindowRect(h, &mut rect).is_err() || rect.right <= rect.left || rect.bottom <= rect.top {
             return None;
         }
-        Some(Cand { rect, task: tasks::is_task_window(h), topmost: ex & WS_EX_TOPMOST.0 != 0 })
+        let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        let maximized = IsZoomed(h).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0;
+        Some(Cand { rect, maximized, task: tasks::is_task_window(h), topmost: ex & WS_EX_TOPMOST.0 != 0 })
     }
 }
 
@@ -77,7 +82,7 @@ pub fn detect(mons: &[Mon]) -> Vec<bool> {
                 if !hits {
                     continue;
                 }
-                if r.left <= mr.left && r.top <= mr.top && r.right >= mr.right && r.bottom >= mr.bottom {
+                if !c.maximized && r.left <= mr.left && r.top <= mr.top && r.right >= mr.right && r.bottom >= mr.bottom {
                     return true;
                 }
                 if c.task && !c.topmost {

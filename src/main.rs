@@ -12,6 +12,7 @@ mod settings;
 mod tasks;
 mod theme;
 mod tray;
+mod winkey;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;

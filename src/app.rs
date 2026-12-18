@@ -32,6 +32,7 @@ use crate::safety;
 use crate::settings::{self, IconSize, Settings, ThemeKind};
 use crate::tasks::{self, Task};
 use crate::tray;
+use crate::winkey;
 
 pub const WM_APPBAR: u32 = WM_APP + 1;
 pub const WM_PROGRAMS: u32 = WM_APP + 2;
@@ -143,6 +144,8 @@ pub enum Cmd {
     /// New fullscreen state per monitor: hide/show that monitor's bars.
     Fullscreen(Vec<bool>),
     ResizeSettings(Option<(i32, i32)>),
+    /// Our bars' space is not reserved: register them with Explorer again.
+    ReRegisterBars,
     TrayEvent(u64, tray::Ev, i32, i32),
     TrayTip(Option<(String, RECT, bool, usize)>),
     TrayOverflow(i32, i32),
@@ -174,6 +177,8 @@ pub struct App {
     pub task_mon: Vec<usize>,
     /// Fullscreen state per monitor as last applied (empty = unknown).
     pub fs: Vec<bool>,
+    pub last_rereg: Instant,
+    pub rereg_tries: u32,
     pub programs: Vec<Program>,
     pub pins: Vec<usize>,
     pub desk_items: Vec<DesktopItem>,
@@ -273,7 +278,8 @@ fn appbar_new(h: HWND) {
             uCallbackMessage: WM_APPBAR,
             ..Default::default()
         };
-        SHAppBarMessage(ABM_NEW, &mut abd);
+        let r = SHAppBarMessage(ABM_NEW, &mut abd);
+        safety::log(&format!("appbar: ABM_NEW {:x} -> {r}", h.0 as usize));
     }
 }
 
@@ -284,7 +290,8 @@ fn appbar_remove(h: HWND) {
             hWnd: h,
             ..Default::default()
         };
-        SHAppBarMessage(ABM_REMOVE, &mut abd);
+        let r = SHAppBarMessage(ABM_REMOVE, &mut abd);
+        safety::log(&format!("appbar: ABM_REMOVE {:x} -> {r}", h.0 as usize));
     }
 }
 
@@ -418,6 +425,8 @@ pub fn run() -> i32 {
         task_min: vec![],
         task_mon: vec![],
         fs: vec![],
+        last_rereg: Instant::now() - std::time::Duration::from_secs(60),
+        rereg_tries: 0,
         programs: vec![],
         pins: vec![],
         desk_items: programs::desktop_items(),
@@ -462,6 +471,7 @@ pub fn run() -> i32 {
         SetTimer(Some(ctrl), TIMER_CLOCK, 1000, None);
     }
 
+    winkey::start(ctrl);
     run_cmds(vec![Cmd::Relayout, Cmd::ToggleShell]);
     with_app(|a| a.refresh_tasks());
 
@@ -503,6 +513,8 @@ fn shutdown() {
     for b in bars {
         unregister_bar(b);
     }
+    winkey::set_active(false);
+    winkey::stop();
     tray::stop();
     safety::restore_taskbar();
     safety::log("normal exit: taskbar restored");
@@ -587,6 +599,9 @@ fn run_cmd(c: Cmd) {
         }
         Cmd::ShowSettings => show_settings(),
         Cmd::ResizeSettings(at) => resize_settings(at),
+        // Explorer does not give space back to a bar window it saw removed:
+        // re-registering means fresh bar windows (relayout).
+        Cmd::ReRegisterBars => relayout(),
         Cmd::TrayEvent(id, ev, x, y) => {
             hide_tip();
             tray::send(id, ev, x, y);
@@ -741,7 +756,13 @@ fn relayout() {
 /// calling SHAppBarMessage re-entrantly deadlocks with Explorer.
 fn place_bars() {
     let Some((bars, on, newly)) = with_app(|a| {
-        let newly: Vec<HWND> = a.bars.iter().map(|b| b.0).filter(|h| !a.registered.contains(&key(*h))).collect();
+        // Only while the shell is on: marking bars registered while it is off
+        // (a deferred TIMER_PLACE) would skip their ABM_NEW later.
+        let newly: Vec<HWND> = if a.shell_on {
+            a.bars.iter().map(|b| b.0).filter(|h| !a.registered.contains(&key(*h))).collect()
+        } else {
+            vec![]
+        };
         for h in &newly {
             a.registered.insert(key(*h));
         }
@@ -787,6 +808,7 @@ fn toggle_shell() {
                 let _ = ShowWindow(*d, SW_HIDE);
             }
         }
+        winkey::set_active(false);
         tray::stop();
         safety::restore_taskbar();
         with_app(|a| {
@@ -800,16 +822,16 @@ fn toggle_shell() {
         if let Some(ctrl) = with_app(|a| a.ctrl) {
             tray::start(ctrl);
         }
-        place_bars();
+        winkey::set_active(true);
         unsafe {
             for d in &desktops {
                 let _ = SetWindowPos(*d, Some(desktop_insert_after(*d)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 let _ = ShowWindow(*d, SW_SHOWNA);
             }
-            for (b, _, _) in &bars {
-                let _ = ShowWindow(*b, SW_SHOWNA);
-            }
         }
+        // Fresh bar windows on every turn-on: re-registering the old ones
+        // sometimes left no reserved space. check_reservation() covers the rest.
+        relayout();
         safety::log("shell ON");
     }
     redraw_all();
@@ -857,7 +879,7 @@ fn show_launcher() {
     };
     unsafe {
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), rect.0, rect.1, rect.2, rect.3, SWP_SHOWWINDOW);
-        let _ = SetForegroundWindow(h);
+        tasks::activate(key(h));
         let _ = SetFocus(Some(h));
         let _ = InvalidateRect(Some(h), None, false);
     }
@@ -1164,6 +1186,41 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Is every bar's edge really kept out of its monitor's work area? Explorer
+    /// can drop the reservation (seen after Ctrl+Win+T off/on). At most every 5 s.
+    fn check_reservation(&mut self) -> Option<Cmd> {
+        if !self.shell_on || self.last_rereg.elapsed().as_secs() < 5 || self.rereg_tries >= 3 {
+            return None;
+        }
+        for (_, role, m) in &self.bars {
+            let Some(mon) = self.mons.get(*m) else { continue };
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !unsafe { GetMonitorInfoW(HMONITOR(mon.hmon as *mut _), &mut mi) }.as_bool() {
+                continue;
+            }
+            let (edge, th) = role.spec();
+            let px = (th * self.mon_scale(*m)).round() as i32 - 2;
+            let (w, r) = (mi.rcWork, mi.rcMonitor);
+            let ok = match edge {
+                ABE_BOTTOM => w.bottom <= r.bottom - px,
+                ABE_TOP => w.top >= r.top + px,
+                ABE_LEFT => w.left >= r.left + px,
+                _ => w.right <= r.right - px,
+            };
+            if !ok {
+                self.last_rereg = Instant::now();
+                self.rereg_tries += 1;
+                safety::log(&format!("appbar space lost on monitor {m} -> re-registering bars (try {})", self.rereg_tries));
+                if self.rereg_tries == 3 {
+                    safety::log("appbar: giving up after 3 tries (Ctrl+Win+T twice re-registers)");
+                }
+                return Some(Cmd::ReRegisterBars);
+            }
+        }
+        self.rereg_tries = 0;
+        None
     }
 
     /// Re-detect fullscreen windows; a command when a monitor's state changed.
@@ -1523,6 +1580,7 @@ impl App {
                         }
                     }
                     let fs = self.check_fullscreen();
+                    let fix = self.check_reservation();
                     {
                         // cheap; also catches windows moved between monitors by keyboard
                         self.refresh_tasks();
@@ -1536,8 +1594,9 @@ impl App {
                         self.minute = st.wMinute;
                         return (Some(LRESULT(0)), fs.into_iter().chain(Some(Cmd::RedrawAll)).collect());
                     }
-                    if let Some(c) = fs {
-                        return (Some(LRESULT(0)), vec![c]);
+                    let cmds: Vec<Cmd> = fs.into_iter().chain(fix).collect();
+                    if !cmds.is_empty() {
+                        return (Some(LRESULT(0)), cmds);
                     }
                 }
                 (Some(LRESULT(0)), vec![])
@@ -1550,6 +1609,26 @@ impl App {
                 (Some(LRESULT(0)), vec![])
             }
             WM_EXIT_REQ if kind == Kind::Controller => (Some(LRESULT(0)), vec![Cmd::Exit]),
+            winkey::WM_WINKEY if kind == Kind::Controller => {
+                if !self.shell_on {
+                    return (Some(LRESULT(0)), vec![]);
+                }
+                let mut p = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut p);
+                }
+                let m = self
+                    .mons
+                    .iter()
+                    .position(|m| p.x >= m.rect.left && p.x < m.rect.right && p.y >= m.rect.top && p.y < m.rect.bottom)
+                    .unwrap_or(0);
+                // a fullscreen app on that monitor keeps its keyboard (like games expect)
+                if self.fs.get(m).copied().unwrap_or(false) {
+                    return (Some(LRESULT(0)), vec![]);
+                }
+                self.launcher_mon = m;
+                (Some(LRESULT(0)), vec![Cmd::ToggleLauncher])
+            }
             WM_PROGRAMS => {
                 if let Some(p) = PROGRAMS.lock().unwrap().take() {
                     self.pins = programs::default_pins(&p);
