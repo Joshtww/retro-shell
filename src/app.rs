@@ -31,6 +31,7 @@ use crate::programs::{self, DesktopItem, Program};
 use crate::safety;
 use crate::settings::{self, IconSize, Settings, ThemeKind};
 use crate::tasks::{self, Task};
+use crate::tray;
 
 pub const WM_APPBAR: u32 = WM_APP + 1;
 pub const WM_PROGRAMS: u32 = WM_APP + 2;
@@ -78,6 +79,7 @@ pub enum Kind {
     Bar(Role),
     Launcher,
     Settings,
+    Tip,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -103,6 +105,8 @@ pub enum Hit {
     SetIcon(IconSize),
     SetAccent(usize),
     Autostart(bool),
+    Tray(u64),
+    TrayMore,
 }
 
 pub struct Surf {
@@ -138,6 +142,9 @@ pub enum Cmd {
     RedrawAll,
     Fullscreen(usize, bool),
     ResizeSettings(Option<(i32, i32)>),
+    TrayEvent(u64, tray::Ev, i32, i32),
+    TrayTip(Option<(String, RECT, bool, usize)>),
+    TrayOverflow(i32, i32),
 }
 
 pub struct App {
@@ -150,6 +157,9 @@ pub struct App {
     /// (window, role, monitor index)
     pub bars: Vec<(HWND, Role, usize)>,
     pub launcher: HWND,
+    pub tip: HWND,
+    /// Lines of the tooltip currently shown.
+    pub tip_lines: Vec<String>,
     /// Monitor the launcher opens on (the one whose Start was clicked).
     pub launcher_mon: usize,
     pub settings_wnd: Option<HWND>,
@@ -177,6 +187,8 @@ pub struct App {
     pub hooks: Vec<HWINEVENTHOOK>,
     pub registered: std::collections::HashSet<isize>,
     pub minute: u16,
+    /// How many tray icons the primary bar could show (rest go to the overflow menu).
+    pub tray_shown: Cell<usize>,
     pub user: String,
 }
 
@@ -347,8 +359,9 @@ pub fn run() -> i32 {
     }
     register_class(w!("RetroShellCtrl"), false);
     register_class(w!("RetroShellDesktop"), true);
-    register_class(w!("RetroShellBar"), false);
+    register_class(w!("RetroShellBar"), true);
     register_class(w!("RetroShellLauncher"), false);
+    register_class(w!("RetroShellTip"), false);
     register_class(w!("RetroShellSettings"), false);
 
     let settings = Settings::load();
@@ -365,11 +378,18 @@ pub fn run() -> i32 {
         (0, 0, 100, 100),
     );
     round_corners(launcher);
+    let tip = create(
+        w!("RetroShellTip"),
+        w!("Retro Shell Tooltip"),
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        WS_POPUP,
+        (0, 0, 10, 10),
+    );
     tasks::NOTIFY_HWND.store(key(ctrl), std::sync::atomic::Ordering::Relaxed);
     icons::NOTIFY.store(key(ctrl), std::sync::atomic::Ordering::Relaxed);
 
     let mut surfs = HashMap::new();
-    for (h, k) in [(ctrl, Kind::Controller), (launcher, Kind::Launcher)] {
+    for (h, k) in [(ctrl, Kind::Controller), (launcher, Kind::Launcher), (tip, Kind::Tip)] {
         surfs.insert(key(h), Surf::new(h, k, 0));
     }
 
@@ -384,6 +404,8 @@ pub fn run() -> i32 {
         bars: vec![],
         launcher,
         launcher_mon: 0,
+        tip,
+        tip_lines: vec![],
         settings_wnd: None,
         surfs,
         shell_on: false,
@@ -408,6 +430,7 @@ pub fn run() -> i32 {
         hooks: tasks::install_hooks(),
         registered: Default::default(),
         minute: st.wMinute,
+        tray_shown: Cell::new(0),
         user: std::env::var("USERNAME").unwrap_or_else(|_| "User".into()),
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
@@ -452,6 +475,17 @@ pub fn run() -> i32 {
         }
     }
     shutdown();
+    // Release windows, render targets and COM objects now, while COM and the
+    // DLLs are alive, not from thread-local destructors during process exit.
+    let wins = with_app(|a| a.surfs.keys().copied().collect::<Vec<_>>()).unwrap_or_default();
+    for h in wins {
+        unsafe {
+            let _ = DestroyWindow(hw(h));
+        }
+    }
+    drop(APP.with(|a| a.borrow_mut().take()));
+    crate::gfx::release();
+    safety::log("exit: app state released");
     0
 }
 
@@ -465,6 +499,7 @@ fn shutdown() {
     for b in bars {
         unregister_bar(b);
     }
+    tray::stop();
     safety::restore_taskbar();
     safety::log("normal exit: taskbar restored");
 }
@@ -548,6 +583,13 @@ fn run_cmd(c: Cmd) {
         }
         Cmd::ShowSettings => show_settings(),
         Cmd::ResizeSettings(at) => resize_settings(at),
+        Cmd::TrayEvent(id, ev, x, y) => {
+            hide_tip();
+            tray::send(id, ev, x, y);
+        }
+        Cmd::TrayTip(Some((text, r, below, mon))) => show_tip(&text, r, below, mon),
+        Cmd::TrayTip(None) => hide_tip(),
+        Cmd::TrayOverflow(x, y) => tray_overflow(x, y),
         Cmd::Relayout => relayout(),
         Cmd::PlaceBars => place_bars(),
         Cmd::ToggleShell => toggle_shell(),
@@ -755,12 +797,16 @@ fn toggle_shell() {
                 let _ = ShowWindow(*d, SW_HIDE);
             }
         }
+        tray::stop();
         safety::restore_taskbar();
         with_app(|a| a.shell_on = false);
         safety::log("shell OFF (normal Windows)");
     } else {
         safety::hide_taskbar();
         with_app(|a| a.shell_on = true);
+        if let Some(ctrl) = with_app(|a| a.ctrl) {
+            tray::start(ctrl);
+        }
         place_bars();
         unsafe {
             for d in &desktops {
@@ -927,6 +973,71 @@ fn task_menu(h: isize, x: i32, y: i32) {
     }
 }
 
+pub const TIP_FONT_SIZE: f32 = 12.0;
+pub const TIP_PAD: (f32, f32) = (9.0, 6.0);
+pub const TIP_LINE: f32 = 17.0;
+
+/// Show a tooltip for a tray icon at screen rect `r` on monitor `mon`.
+fn show_tip(text: &str, r: RECT, below: bool, mon: usize) {
+    let Some((tip, x, y, w, h)) = with_app(|a| {
+        let lines: Vec<String> = text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).take(6).collect();
+        if lines.is_empty() {
+            return None;
+        }
+        let s = a.mon_scale(mon);
+        let font = crate::gfx::Font::new(crate::theme::font_family(a.settings.theme), TIP_FONT_SIZE, 400);
+        let tw = lines.iter().map(|l| crate::gfx::Canvas::text_width(l, &font)).fold(0.0f32, f32::max).min(460.0);
+        let (lw, lh) = (tw + 2.0 * TIP_PAD.0 + 2.0, lines.len() as f32 * TIP_LINE + 2.0 * TIP_PAD.1);
+        let (w, h) = ((lw * s).ceil() as i32, (lh * s).ceil() as i32);
+        let m = a.mons.get(mon).map_or(r, |m| m.rect);
+        let x = ((r.left + r.right) / 2 - w / 2).clamp(m.left + 4, (m.right - w - 4).max(m.left));
+        let y = if below { r.bottom + (6.0 * s) as i32 } else { r.top - h - (6.0 * s) as i32 };
+        a.tip_lines = lines;
+        if let Some(sf) = a.surfs.get_mut(&key(a.tip)) {
+            sf.mon = mon;
+        }
+        Some((a.tip, x, y, w, h))
+    })
+    .flatten() else {
+        return;
+    };
+    unsafe {
+        let _ = SetWindowPos(tip, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = InvalidateRect(Some(tip), None, false);
+    }
+}
+
+fn hide_tip() {
+    if let Some(tip) = with_app(|a| a.tip) {
+        unsafe {
+            let _ = ShowWindow(tip, SW_HIDE);
+        }
+    }
+}
+
+/// Icons that did not fit in the bar, as a menu; choosing one left-clicks it.
+fn tray_overflow(x: i32, y: i32) {
+    let skip = with_app(|a| a.tray_shown.get()).unwrap_or(0);
+    let rest: Vec<tray::TrayIcon> = tray::visible().into_iter().skip(skip).collect();
+    if rest.is_empty() {
+        return;
+    }
+    let names: Vec<String> = rest
+        .iter()
+        .map(|t| {
+            let n = t.tip.lines().next().unwrap_or("").trim().to_string();
+            if n.is_empty() { "(icon)".to_string() } else { n.chars().take(60).collect() }
+        })
+        .collect();
+    let items: Vec<(u32, &str)> = names.iter().enumerate().map(|(i, n)| (i as u32 + 1, n.as_str())).collect();
+    let r = popup(&items, x, y);
+    if r >= 1 {
+        if let Some(t) = rest.get(r as usize - 1) {
+            tray::send(t.id, tray::Ev::Activate, x, y);
+        }
+    }
+}
+
 fn shell_menu(x: i32, y: i32) {
     let items = [
         (1, "Retro Shell settings…"),
@@ -1043,6 +1154,28 @@ impl App {
             .collect()
     }
 
+    /// Screen rect of a hit target on surface `h`, and whether the surface is
+    /// in the top half of its monitor (tooltips then go below it).
+    fn hit_screen_rect(&self, h: isize, hit: &Hit) -> Option<(RECT, bool)> {
+        let s = self.surfs.get(&h)?;
+        let (r, _) = s.hits.iter().find(|(_, x)| x == hit)?;
+        let sc = self.mon_scale(s.mon);
+        let (x0, y0) = Self::screen_pt(s.hwnd, (r.x * sc) as i32, (r.y * sc) as i32);
+        let rc = RECT { left: x0, top: y0, right: x0 + (r.w * sc) as i32, bottom: y0 + (r.h * sc) as i32 };
+        let below = self.mons.get(s.mon).is_some_and(|m| rc.top < (m.rect.top + m.rect.bottom) / 2);
+        Some((rc, below))
+    }
+
+    fn redraw_tray_bars(&self) {
+        for (b, _, m) in &self.bars {
+            if *m == 0 {
+                unsafe {
+                    let _ = InvalidateRect(Some(*b), None, false);
+                }
+            }
+        }
+    }
+
     pub fn task_icon(&self, h: isize) -> Option<Rc<Icon>> {
         icons::for_window(h, if self.scale > 1.2 { 48 } else { 32 })
     }
@@ -1067,6 +1200,7 @@ impl App {
                 Kind::Bar(r) => self.draw_bar(&mut dc, r, s.hwnd),
                 Kind::Launcher => self.draw_launcher(&mut dc),
                 Kind::Settings => self.draw_settings(&mut dc),
+                Kind::Tip => self.draw_tip(&mut dc),
                 Kind::Controller => {}
             }
             let hits = std::mem::take(&mut dc.hits);
@@ -1142,6 +1276,7 @@ impl App {
         if right {
             match hit {
                 Hit::Task(h) => cmds.push(Cmd::TaskMenu(h, sx, sy)),
+                Hit::Tray(id) => cmds.push(Cmd::TrayEvent(id, tray::Ev::RClick, sx, sy)),
                 Hit::Start | Hit::Background | Hit::SettingsBtn => cmds.push(Cmd::ShellMenu(sx, sy)),
                 _ => {}
             }
@@ -1157,6 +1292,8 @@ impl App {
                 cmds.push(Cmd::ToggleLauncher)
             }
             Hit::Task(h) => cmds.push(Cmd::TaskClick(h)),
+            Hit::Tray(id) => cmds.push(Cmd::TrayEvent(id, tray::Ev::LUp, sx, sy)),
+            Hit::TrayMore => cmds.push(Cmd::TrayOverflow(sx, sy)),
             Hit::Pin(i) | Hit::Prog(i) => cmds.extend(self.launch_prog(i)),
             Hit::Recent(i) => {
                 if let Some(r) = self.settings.recent.get(i) {
@@ -1321,10 +1458,17 @@ impl App {
                         let _ = KillTimer(Some(hwnd), id);
                     }
                     self.refresh_tasks();
+                    // foreground changes are when Explorer tends to re-raise its taskbar
+                    tray::ensure_first();
                 } else if id == TIMER_CLOCK {
                     let st = unsafe { GetLocalTime() };
                     if self.shell_on {
                         safety::enforce_hidden();
+                        tray::ensure_first();
+                        tray::catch_up();
+                        if tray::prune() {
+                            self.redraw_tray_bars();
+                        }
                     }
                     {
                         // cheap; also catches windows moved between monitors by keyboard
@@ -1402,8 +1546,24 @@ impl App {
             }
             WM_MOUSEMOVE => {
                 let hit = self.hit_at(h, x, y);
+                let prev = self.surfs.get(&h).and_then(|s| s.hover.clone());
+                let mut cmds = vec![];
+                if prev != hit {
+                    if let Some(Hit::Tray(id)) = hit {
+                        let (sx, sy) = Self::screen_pt(hwnd, x, y);
+                        cmds.push(Cmd::TrayEvent(id, tray::Ev::Move, sx, sy));
+                        if let Some(t) = tray::tip_of(id) {
+                            if let Some((r, below)) = self.hit_screen_rect(h, &Hit::Tray(id)) {
+                                let mon = self.surfs.get(&h).map_or(0, |s| s.mon);
+                                cmds.push(Cmd::TrayTip(Some((t, r, below, mon))));
+                            }
+                        }
+                    } else if matches!(prev, Some(Hit::Tray(_))) {
+                        cmds.push(Cmd::TrayTip(None));
+                    }
+                }
                 self.set_hover(h, hit, true);
-                (Some(LRESULT(0)), vec![])
+                (Some(LRESULT(0)), cmds)
             }
             WM_MOUSELEAVE => {
                 // Never re-arm TrackMouseEvent here: with the cursor outside it
@@ -1411,12 +1571,19 @@ impl App {
                 if let Some(s) = self.surfs.get_mut(&h) {
                     s.tracking = false;
                 }
+                let was_tray = self.surfs.get(&h).is_some_and(|s| matches!(s.hover, Some(Hit::Tray(_))));
                 self.set_hover(h, None, false);
-                (Some(LRESULT(0)), vec![])
+                // RS_KEEP_TIP: test aid (synthetic hovers get an instant mouse-leave)
+                let hide = was_tray && std::env::var_os("RS_KEEP_TIP").is_none();
+                (Some(LRESULT(0)), if hide { vec![Cmd::TrayTip(None)] } else { vec![] })
             }
             WM_LBUTTONDOWN => {
                 let hit = self.hit_at(h, x, y);
                 let cmds = match hit {
+                    Some(Hit::Tray(id)) => {
+                        let (sx, sy) = Self::screen_pt(hwnd, x, y);
+                        vec![Cmd::HideLauncher, Cmd::TrayEvent(id, tray::Ev::LDown, sx, sy)]
+                    }
                     Some(Hit::DeskIcon(i)) => {
                         self.desk_sel = Some(i);
                         vec![Cmd::HideLauncher, Cmd::RedrawAll]
@@ -1433,6 +1600,16 @@ impl App {
                 let cmds = match self.hit_at(h, x, y) {
                     Some(Hit::DeskIcon(_)) | Some(Hit::Background) | None => vec![],
                     Some(hit) => self.click(hwnd, hit, false, x, y),
+                };
+                (Some(LRESULT(0)), cmds)
+            }
+            WM_LBUTTONDBLCLK if matches!(kind, Kind::Bar(_)) => {
+                let cmds = match self.hit_at(h, x, y) {
+                    Some(Hit::Tray(id)) => {
+                        let (sx, sy) = Self::screen_pt(hwnd, x, y);
+                        vec![Cmd::TrayEvent(id, tray::Ev::LDbl, sx, sy)]
+                    }
+                    _ => vec![],
                 };
                 (Some(LRESULT(0)), cmds)
             }
@@ -1473,7 +1650,7 @@ impl App {
                 }
                 (None, vec![])
             }
-            WM_MOUSEACTIVATE if kind == Kind::Desktop || matches!(kind, Kind::Bar(_)) => {
+            WM_MOUSEACTIVATE if kind == Kind::Desktop || kind == Kind::Tip || matches!(kind, Kind::Bar(_)) => {
                 (Some(LRESULT(MA_NOACTIVATE as isize)), vec![])
             }
             WM_CLOSE if kind == Kind::Settings => {
@@ -1519,12 +1696,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             _ => {}
         }
         if msg == tbc && tbc != 0 {
-            // Explorer restarted: hide its new taskbar again and re-register our appbars.
-            let on = with_app(|a| a.shell_on).unwrap_or(false);
-            if on {
+            // Our own tray re-broadcast (tray.rs) also lands here: ignore it.
+            if tray::own_broadcast() {
+                return LRESULT(0);
+            }
+            // Explorer restarted: hide its new taskbar again, re-register our
+            // appbars and make apps re-add their icons to our tray host.
+            let (on, is_ctrl) = with_app(|a| (a.shell_on, a.ctrl == hwnd)).unwrap_or((false, false));
+            if on && is_ctrl {
                 safety::log("TaskbarCreated: explorer restarted, re-hiding");
                 safety::hide_taskbar();
                 run_cmd(Cmd::Relayout);
+                tray::ensure_first();
+                tray::broadcast(true);
             }
             return LRESULT(0);
         }

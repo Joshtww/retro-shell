@@ -186,6 +186,13 @@ unsafe fn load_path(path: &str, size: u32) -> Option<Raw> {
     Some(Raw { w, h, px: if straight { premultiply(px) } else { px } })
 }
 
+/// Convert an icon handle right now (UI thread; used for tray icons, which
+/// the sending app may destroy as soon as its call returns).
+pub fn from_hicon(hi: HICON) -> Option<Rc<Icon>> {
+    let r = unsafe { hicon_pixels(hi) }?;
+    Some(Rc::new(Icon { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), w: r.w, h: r.h, px: r.px }))
+}
+
 unsafe fn hicon_pixels(hi: HICON) -> Option<Raw> {
     let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
     let b = f.CreateBitmapFromHICON(hi).ok()?;

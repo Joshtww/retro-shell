@@ -10,6 +10,7 @@ use crate::gfx::*;
 use crate::icons;
 use crate::settings::{IconSize, ThemeKind};
 use crate::theme::*;
+use crate::tray::{self, TrayIcon};
 
 pub struct Dc<'a> {
     pub cv: &'a mut Canvas,
@@ -346,6 +347,73 @@ impl App {
     }
 
     // =====================================================================
+    // Tray (notification area of other apps; primary monitor only)
+
+    /// Icons to show in a bar with room for `max` slots; the last slot becomes
+    /// an overflow chevron when there are more.
+    fn tray_items(&self, dc: &Dc, max: usize) -> (Vec<TrayIcon>, bool) {
+        if dc.mon != 0 {
+            return (vec![], false);
+        }
+        let v = tray::visible();
+        let over = v.len() > max;
+        let shown: Vec<TrayIcon> = v.into_iter().take(if over { max - 1 } else { max }).collect();
+        self.tray_shown.set(shown.len());
+        (shown, over)
+    }
+
+    fn tray_width(items: &[TrayIcon], over: bool, step: f32) -> f32 {
+        (items.len() + over as usize) as f32 * step
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tray(&self, dc: &mut Dc, items: &[TrayIcon], over: bool, x: f32, cy: f32, size: f32, step: f32, hov: C, radius: f32, glyph: C) {
+        let mut x = x;
+        let cell = |x: f32| R::new(x + 1.0, cy - size / 2.0 - 4.0, step - 2.0, size + 8.0);
+        for t in items {
+            let hr = cell(x);
+            if dc.hov(&Hit::Tray(t.id)) {
+                dc.cv.fill_rr(hr, radius, hov);
+            }
+            if let Some(ic) = &t.icon {
+                dc.cv.icon(ic, R::new(x + (step - size) / 2.0, cy - size / 2.0, size, size));
+            }
+            dc.hit(hr, Hit::Tray(t.id));
+            x += step;
+        }
+        if over {
+            let hr = cell(x);
+            if dc.hov(&Hit::TrayMore) {
+                dc.cv.fill_rr(hr, radius, hov);
+            }
+            let cx = x + step / 2.0;
+            dc.cv.line(cx - 4.5, cy + 2.5, cx, cy - 2.0, glyph, 1.6);
+            dc.cv.line(cx, cy - 2.0, cx + 4.5, cy + 2.5, glyph, 1.6);
+            dc.hit(hr, Hit::TrayMore);
+        }
+    }
+
+    pub fn draw_tip(&self, dc: &mut Dc) {
+        use crate::app::{TIP_FONT_SIZE, TIP_LINE, TIP_PAD};
+        dc.ui();
+        let (lw, lh) = dc.logical();
+        let t = self.settings.theme;
+        let r = R::new(0.0, 0.0, lw, lh);
+        let (bg, border, ink, radius) = match t {
+            ThemeKind::Classic => (hex(0xffffe1), hex(0x767676), hex(0x000000), 0.0),
+            ThemeKind::Calm => (hex(CALM_PANEL), hexa(CALM_INK, 0.18), hex(CALM_INK), 0.0),
+            ThemeKind::Dusk => (hex(0x1e2438), hexa(0xffffff, 0.16), hex(DUSK_TEXT), 0.0),
+        };
+        dc.cv.fill_rr(r, radius, bg);
+        dc.cv.stroke_rr(R::new(0.5, 0.5, lw - 1.0, lh - 1.0), radius, border, 1.0);
+        let font = Font::new(font_family(t), TIP_FONT_SIZE, 400);
+        for (i, line) in self.tip_lines.iter().enumerate() {
+            let y = TIP_PAD.1 + i as f32 * TIP_LINE;
+            dc.cv.text(line, R::new(TIP_PAD.0, y, lw - 2.0 * TIP_PAD.0, TIP_LINE), &font, ink, Align::Left);
+        }
+    }
+
+    // =====================================================================
     // Bars
 
     pub fn draw_bar(&self, dc: &mut Dc, role: Role, hwnd: HWND) {
@@ -400,17 +468,20 @@ impl App {
         let clock = clock12(&st);
         let cf = Font::new(fam, 12.0, 400);
         let tw = dc.cv.measure(&clock, &cf);
-        let tray_w = 14.0 + 18.0 + 10.0 + tw + 14.0;
+        let (items, over) = self.tray_items(dc, 12);
+        let iw = Self::tray_width(&items, over, 22.0);
+        let tray_w = 14.0 + iw + 18.0 + 10.0 + tw + 14.0;
         let tr = R::new(lw - tray_w, 0.0, tray_w, lh);
         dc.cv.vgrad(tr, 0.0, &[(0.0, hex(0x18a0f0)), (0.1, hex(0x0f8ee0)), (1.0, hex(0x0b76cc))]);
         dc.cv.line(tr.x + 0.5, 0.0, tr.x + 0.5, lh, hex(0x0a3f9c), 1.0);
-        let gr = R::new(tr.x + 10.0, (lh - 24.0) / 2.0, 24.0, 24.0);
+        self.draw_tray(dc, &items, over, tr.x + 8.0, lh / 2.0, 16.0, 22.0, hexa(0xffffff, 0.2), 3.0, hex(0xffffff));
+        let gr = R::new(tr.x + 10.0 + iw, (lh - 24.0) / 2.0, 24.0, 24.0);
         if dc.hov(&Hit::SettingsBtn) {
             dc.cv.fill_rr(gr, 4.0, hexa(0xffffff, 0.2));
         }
         glyph_gear(dc.cv, gr.x + 12.0, gr.y + 12.0, 7.0, hex(0xffffff));
         dc.hit(gr, Hit::SettingsBtn);
-        dc.cv.text(&clock, R::new(tr.x + 42.0, 0.0, tw + 4.0, lh), &cf, hex(0xffffff), Align::Left);
+        dc.cv.text(&clock, R::new(tr.x + 42.0 + iw, 0.0, tw + 4.0, lh), &cf, hex(0xffffff), Align::Left);
 
         // task buttons
         let x0 = 110.0;
@@ -524,17 +595,20 @@ impl App {
         let clock = clock24(&st);
         let cf = Font::new(fam, 13.0, 500);
         let tw = dc.cv.measure(&clock, &cf);
-        let pw = 18.0 + 24.0 + 12.0 + tw + 18.0;
+        let (items, over) = self.tray_items(dc, 10);
+        let iw = Self::tray_width(&items, over, 32.0);
+        let pw = 18.0 + iw + 24.0 + 12.0 + tw + 18.0;
         let pill = R::new(lw - 20.0 - pw, lh - 20.0 - 64.0, pw, 64.0);
         dc.cv.fill_rr(pill, 20.0, hexa(CALM_PANEL, 0.82));
         dc.cv.stroke_rr(pill, 20.0, hexa(CALM_INK, 0.08), 1.0);
-        let gr = R::new(pill.x + 12.0, pill.y + 14.0, 36.0, 36.0);
+        self.draw_tray(dc, &items, over, pill.x + 12.0, pill.y + 32.0, 20.0, 32.0, hexa(CALM_INK, 0.07), 10.0, ink);
+        let gr = R::new(pill.x + 12.0 + iw, pill.y + 14.0, 36.0, 36.0);
         if dc.hov(&Hit::SettingsBtn) {
             dc.cv.fill_rr(gr, 10.0, hexa(CALM_INK, 0.07));
         }
         glyph_gear(dc.cv, gr.x + 18.0, gr.y + 18.0, 8.0, ink);
         dc.hit(gr, Hit::SettingsBtn);
-        dc.cv.text(&clock, R::new(pill.x + 54.0, pill.y, tw + 4.0, 64.0), &cf, ink, Align::Left);
+        dc.cv.text(&clock, R::new(pill.x + 54.0 + iw, pill.y, tw + 4.0, 64.0), &cf, ink, Align::Left);
     }
 
     fn draw_dusk_top(&self, dc: &mut Dc) {
@@ -552,6 +626,9 @@ impl App {
         dc.cv.text(&active, R::new(16.0, 0.0, (lw / 2.0 - 140.0).max(80.0), lh), &Font::new(fam, 13.0, 600), hex(DUSK_TEXT), Align::Left);
         dc.cv.text(&center, R::new(lw / 2.0 - 150.0, 0.0, 300.0, lh), &Font::new(fam, 13.0, 500), hex(DUSK_TEXT), Align::Center);
         let gr = R::new(lw - 16.0 - 28.0, (lh - 28.0) / 2.0, 28.0, 28.0);
+        let (items, over) = self.tray_items(dc, 14);
+        let iw = Self::tray_width(&items, over, 30.0);
+        self.draw_tray(dc, &items, over, gr.x - 8.0 - iw, lh / 2.0, 18.0, 30.0, hexa(0xffffff, 0.12), 8.0, hex(DUSK_TEXT));
         if dc.hov(&Hit::SettingsBtn) {
             dc.cv.fill_rr(gr, 8.0, hexa(0xffffff, 0.12));
         }

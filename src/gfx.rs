@@ -129,6 +129,12 @@ pub fn gfx() -> Rc<Gfx> {
     })
 }
 
+/// Release the D2D/DirectWrite factories before process exit (not from TLS
+/// destructors while DLLs are being unloaded).
+pub fn release() {
+    GFX.with(|g| g.borrow_mut().take());
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -328,6 +334,34 @@ impl Canvas {
         if let Some(g) = &p.geo {
             unsafe { self.rt.DrawGeometry(g, self.b(c), w, None::<&ID2D1StrokeStyle>) }
         }
+    }
+
+    /// Width in logical px of one line of `s` (no render target needed).
+    pub fn text_width(s: &str, f: &Font) -> f32 {
+        let g = gfx();
+        let fam = g.resolve_family(f.family);
+        unsafe {
+            let wf = wide(&fam);
+            let Ok(tf) = g.dw.CreateTextFormat(
+                PCWSTR(wf.as_ptr()),
+                None,
+                DWRITE_FONT_WEIGHT(f.weight as i32),
+                if f.italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL },
+                DWRITE_FONT_STRETCH_NORMAL,
+                f.size,
+                w!("en-us"),
+            ) else {
+                return 0.0;
+            };
+            let ws: Vec<u16> = s.encode_utf16().collect();
+            if let Ok(l) = g.dw.CreateTextLayout(&ws, &tf, 10000.0, 1000.0) {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                if l.GetMetrics(&mut m).is_ok() {
+                    return m.widthIncludingTrailingWhitespace;
+                }
+            }
+        }
+        0.0
     }
 
     fn format(&mut self, f: &Font, align: Align, wrap: bool) -> Option<IDWriteTextFormat> {

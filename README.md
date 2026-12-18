@@ -40,6 +40,14 @@ This produces `target\release\retro-shell.exe`, a single exe of about 600 KB. It
 - Scale follows each monitor's DPI, except Classic, which uses a fixed 150% by default.
 - Plugging a monitor in or out, or changing its scale, rebuilds the layout automatically.
 
+### Tray icons
+
+- Other apps' notification icons (Steam, Discord, Bluetooth...) show in the bar: Classic's blue tray, Calm's clock pill, Dusk's top bar. They appear on the primary monitor only.
+- Click, double-click, right-click (the app's own menu) and hover all reach the app the same way the Windows taskbar delivers them. Hovering shows the app's tooltip.
+- Icons that don't fit go behind a chevron (`^`). It opens a menu, and choosing an entry clicks that icon.
+- How it works: Retro Shell owns a hidden `Shell_TrayWnd` window placed ahead of Explorer's, so `Shell_NotifyIcon` reaches it first. Every message is forwarded unchanged to Explorer's real tray. Explorer therefore always has every icon, and when Retro Shell exits or crashes, apps carry on with Explorer's tray.
+- Windows' own system icons (volume, network, battery) are drawn by the Windows 11 taskbar itself, not by `Shell_NotifyIcon`, so they don't appear.
+
 ## Getting the taskbar back (safety)
 
 The real taskbar is restored on all of these:
@@ -60,7 +68,7 @@ If the taskbar is ever missing, run this:
 
 If you can't run it, fix it by hand. Press **Win+R**, run `explorer.exe`, open **Settings → Personalization → Taskbar → Taskbar behaviors** and untick **Automatically hide the taskbar**. If needed, restart Explorer from Task Manager.
 
-How it hides the taskbar: it sets the taskbar's AppBar state to auto-hide, which frees the work area, and hides `Shell_TrayWnd` and `Shell_SecondaryTrayWnd`. The original state is kept in `%LOCALAPPDATA%\RetroShell\restore-state.txt` until it is restored. A log is written to `%LOCALAPPDATA%\RetroShell\retro-shell.log`. Set `RS_TRACE=1` to trace every message.
+How it hides the taskbar: it sets the taskbar's AppBar state to auto-hide, which frees the work area, and hides `Shell_TrayWnd` and `Shell_SecondaryTrayWnd`. The original state is kept in `%LOCALAPPDATA%\RetroShell\restore-state.txt` until it is restored. A log is written to `%LOCALAPPDATA%\RetroShell\retro-shell.log`. Set `RS_TRACE=1` to trace every message. `RS_KEEP_TIP=1` keeps tray tooltips open (a test aid for synthetic hovers).
 
 ## Code map
 
@@ -73,12 +81,12 @@ How it hides the taskbar: it sets the taskbar's AppBar state to auto-hide, which
 | `src/gfx.rs` | small Direct2D/DirectWrite wrapper |
 | `src/icons.rs` | async icon extraction (worker threads, never on the UI thread) |
 | `src/monitors.rs` | display enumeration (primary first) and window → monitor lookup |
+| `src/tray.rs` | notification area host: owns a `Shell_TrayWnd`, forwards to Explorer, sends clicks to apps |
 | `src/tasks.rs` | Alt-Tab-style window list with WinEvent hooks |
 | `src/programs.rs` | Start Menu and AppsFolder scan, search, launching, desktop items |
 
 ## Known gaps (Stage 2)
 
-- **Tray icons of other apps:** not shown. The tray has only our clock and settings.
 - **Fullscreen apps:** basic only. On `ABN_FULLSCREENAPP` the bars drop below the fullscreen window.
 - **Show desktop (Win+D):** our bar can be briefly hidden during the minimize-all animation.
 - **Desktop:** icons can't be dragged or rearranged, there is no file context menu, and the desktop doesn't watch the folder (use Refresh).

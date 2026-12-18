@@ -10,6 +10,7 @@ mod safety;
 mod settings;
 mod tasks;
 mod theme;
+mod tray;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -97,5 +98,6 @@ fn main() {
 
     let code = std::panic::catch_unwind(app::run).unwrap_or(1);
     safety::restore_taskbar();
+    safety::log("exit: leaving main");
     std::process::exit(code);
 }

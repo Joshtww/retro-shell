@@ -48,9 +48,20 @@ pub fn log(msg: &str) {
 pub fn taskbar_windows() -> Vec<HWND> {
     let mut v = Vec::new();
     unsafe {
-        if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
-            if !h.is_invalid() {
-                v.push(h);
+        // Our own tray host has this class too (tray.rs): skip windows of this process.
+        let mut after: Option<HWND> = None;
+        for _ in 0..8 {
+            match FindWindowExW(None, after, w!("Shell_TrayWnd"), PCWSTR::null()) {
+                Ok(h) if !h.is_invalid() => {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(h, Some(&mut pid));
+                    if pid != std::process::id() {
+                        v.push(h);
+                        break;
+                    }
+                    after = Some(h);
+                }
+                _ => break,
             }
         }
         let mut after: Option<HWND> = None;
