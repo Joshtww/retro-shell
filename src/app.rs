@@ -190,6 +190,8 @@ pub enum Cmd {
     ResizeSettings(Option<(i32, i32)>),
     /// Our bars' space is not reserved: register them with Explorer again.
     ReRegisterBars,
+    /// Explorer restarted: hide its new taskbar, re-register bars, re-gather tray icons.
+    ExplorerRestarted,
     TrayEvent(u64, tray::Ev, i32, i32),
     TrayTip(Option<(String, RECT, bool, usize)>),
     TrayOverflow(i32, i32),
@@ -235,6 +237,11 @@ pub struct App {
     /// Fullscreen state per monitor as last applied (empty = unknown).
     pub fs: Vec<bool>,
     pub last_rereg: Instant,
+    /// Explorer's taskbar window as last seen (0 = not yet), and a new one
+    /// seen once but not yet acted on (Explorer restarted: explorer_watch).
+    ex_tray: isize,
+    ex_tray_new: isize,
+    last_ex_restart: Option<Instant>,
     pub rereg_tries: u32,
     pub programs: Vec<Program>,
     pub pins: Vec<usize>,
@@ -524,6 +531,9 @@ pub fn run() -> i32 {
         task_mon: vec![],
         fs: vec![],
         last_rereg: Instant::now() - std::time::Duration::from_secs(60),
+        ex_tray: 0,
+        ex_tray_new: 0,
+        last_ex_restart: None,
         rereg_tries: 0,
         programs: vec![],
         pins: vec![],
@@ -708,6 +718,26 @@ fn run_cmd(c: Cmd) {
         // Explorer does not give space back to a bar window it saw removed:
         // re-registering means fresh bar windows (relayout).
         Cmd::ReRegisterBars => relayout(),
+        Cmd::ExplorerRestarted => {
+            // TaskbarCreated and explorer_watch can both report one restart
+            let (on, recent) = with_app(|a| {
+                let recent = a.last_ex_restart.is_some_and(|t| t.elapsed().as_secs() < 5);
+                if a.shell_on && !recent {
+                    a.last_ex_restart = Some(Instant::now());
+                    a.ex_tray = tray::explorer_tray().map(|h| h.0 as isize).unwrap_or(0);
+                    a.ex_tray_new = 0;
+                    a.rereg_tries = 0;
+                }
+                (a.shell_on, recent)
+            })
+            .unwrap_or((false, true));
+            if on && !recent {
+                safety::hide_taskbar();
+                relayout();
+                tray::ensure_first();
+                tray::broadcast(true);
+            }
+        }
         Cmd::TrayEvent(id, ev, x, y) => {
             hide_tip();
             tray::send(id, ev, x, y);
@@ -1488,6 +1518,29 @@ impl App {
         }
     }
 
+    /// Explorer's own TaskbarCreated broadcast does not always reach us (seen
+    /// with our tray host already in place), so also watch its taskbar window:
+    /// a new one, still there a second later, means Explorer restarted.
+    fn explorer_watch(&mut self) -> Option<Cmd> {
+        let now = tray::explorer_tray().map(|h| h.0 as isize).unwrap_or(0);
+        if now == 0 || now == self.ex_tray {
+            self.ex_tray_new = 0;
+            return None;
+        }
+        if self.ex_tray == 0 {
+            self.ex_tray = now; // first look
+            return None;
+        }
+        if self.ex_tray_new != now {
+            self.ex_tray_new = now; // give the new Explorer a moment
+            return None;
+        }
+        safety::log(&format!("explorer restarted (taskbar window {:x} -> {now:x})", self.ex_tray));
+        self.ex_tray = now;
+        self.ex_tray_new = 0;
+        Some(Cmd::ExplorerRestarted)
+    }
+
     /// Is every bar's edge really kept out of its monitor's work area? Explorer
     /// can drop the reservation (seen after Ctrl+Win+T off/on). At most every 5 s.
     fn check_reservation(&mut self) -> Option<Cmd> {
@@ -1992,7 +2045,7 @@ impl App {
                         }
                     }
                     let fs = self.check_fullscreen();
-                    let fix = self.check_reservation();
+                    let fix = self.explorer_watch().or_else(|| self.check_reservation());
                     {
                         // cheap; also catches windows moved between monitors by keyboard
                         self.refresh_tasks();
@@ -2339,10 +2392,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let (on, is_ctrl) = with_app(|a| (a.shell_on, a.ctrl == hwnd)).unwrap_or((false, false));
             if on && is_ctrl {
                 safety::log("TaskbarCreated: explorer restarted, re-hiding");
-                safety::hide_taskbar();
-                run_cmd(Cmd::Relayout);
-                tray::ensure_first();
-                tray::broadcast(true);
+                run_cmd(Cmd::ExplorerRestarted);
             }
             return LRESULT(0);
         }
