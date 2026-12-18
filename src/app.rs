@@ -31,6 +31,7 @@ use crate::programs::{self, DesktopItem, Program};
 use crate::safety;
 use crate::settings::{self, IconSize, Settings, ThemeKind};
 use crate::shellmenu;
+use crate::{deskwatch, rename};
 use crate::tasks::{self, Task};
 use crate::tray;
 use crate::winkey;
@@ -191,6 +192,10 @@ pub enum Cmd {
     /// Pin menu of program .0 at screen x/y, owned by window .3 (the launcher
     /// must own it, or it would lose activation and close).
     PinMenu(usize, i32, i32, HWND),
+    /// Desktop background menu (Explorer's New/Paste... plus ours) at screen x/y.
+    DeskBgMenu(i32, i32),
+    /// Open the rename box on desktop item .0.
+    Rename(usize),
     /// Explorer's context menu of desktop item .0 at screen x/y.
     DeskMenu(usize, i32, i32),
     /// Windows on monitor .0 that did not fit in its bar, as a menu.
@@ -231,6 +236,9 @@ pub struct App {
     pub desk_sel: Option<usize>,
     pub desk_grid: Cell<DeskGrid>,
     pub drag: Option<Drag>,
+    /// When a background-menu command ran (New...): the one item it adds
+    /// within a few seconds opens in the rename box, as in Explorer.
+    pub rename_new: Option<Instant>,
     pub query: String,
     pub results: Vec<usize>,
     pub all_programs: bool,
@@ -513,6 +521,7 @@ pub fn run() -> i32 {
         desk_sel: None,
         desk_grid: Cell::new(DeskGrid::default()),
         drag: None,
+        rename_new: None,
         query: String::new(),
         results: vec![],
         all_programs: false,
@@ -555,6 +564,7 @@ pub fn run() -> i32 {
     }
 
     winkey::start(ctrl);
+    deskwatch::start(ctrl);
     run_cmds(vec![Cmd::Relayout, Cmd::ToggleShell]);
     with_app(|a| a.refresh_tasks());
 
@@ -598,6 +608,8 @@ fn shutdown() {
     }
     winkey::set_active(false);
     winkey::stop();
+    deskwatch::stop();
+    rename::finish(false);
     tray::stop();
     safety::restore_taskbar();
     safety::log("normal exit: taskbar restored");
@@ -699,9 +711,28 @@ fn run_cmd(c: Cmd) {
             let Some(name) = name else { return };
             if let Some(verb) = shellmenu::show(ctrl, &name, x, y) {
                 safety::log(&format!("desktop menu: '{verb}' on {name}"));
-                unsafe {
-                    SetTimer(Some(ctrl), TIMER_DESK, 1500, None);
+                if verb.eq_ignore_ascii_case("rename") {
+                    run_cmd(Cmd::Rename(i));
                 }
+                // other changes (Delete, Cut...) arrive through deskwatch
+            }
+        }
+        Cmd::DeskBgMenu(x, y) => {
+            let Some(ctrl) = with_app(|a| a.ctrl) else { return };
+            let dir = programs::known_folder(&FOLDERID_Desktop).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            match shellmenu::show_background(ctrl, x, y, SHELL_ITEMS, &dir) {
+                shellmenu::BgPick::Ours(id) => shell_action(id),
+                shellmenu::BgPick::Shell(verb) => {
+                    safety::log(&format!("desktop background menu: '{verb}'"));
+                    with_app(|a| a.rename_new = Some(Instant::now()));
+                }
+                shellmenu::BgPick::None => {}
+            }
+        }
+        Cmd::Rename(i) => {
+            match with_app(|a| a.rename_target(i)) {
+                Some(Some((rect, path, shown, ext, scale))) => rename::begin(rect, &path, &shown, &ext, scale),
+                _ => safety::log(&format!("rename: item {i} is not a file")),
             }
         }
         Cmd::Relayout => relayout(),
@@ -1272,16 +1303,22 @@ fn tray_overflow(x: i32, y: i32) {
     }
 }
 
+/// Our own desktop/Start menu entries (also appended to Explorer's desktop menu).
+const SHELL_ITEMS: &[(u32, &str)] = &[
+    (1, "Retro Shell settings…"),
+    (2, "Refresh desktop"),
+    (5, "Arrange icons by name"),
+    (0, ""),
+    (3, "Back to Windows (Ctrl+Win+T)"),
+    (4, "Exit Retro Shell"),
+];
+
 fn shell_menu(x: i32, y: i32) {
-    let items = [
-        (1, "Retro Shell settings…"),
-        (2, "Refresh desktop"),
-        (5, "Arrange icons by name"),
-        (0, ""),
-        (3, "Back to Windows (Ctrl+Win+T)"),
-        (4, "Exit Retro Shell"),
-    ];
-    match popup(&items, x, y) {
+    shell_action(popup(SHELL_ITEMS, x, y));
+}
+
+fn shell_action(id: u32) {
+    match id {
         1 => run_cmd(Cmd::ShowSettings),
         2 => {
             with_app(|a| a.desk_items = programs::desktop_items());
@@ -1567,6 +1604,36 @@ impl App {
         self.settings.save();
     }
 
+    /// Where and what to rename for desktop item `i`: label rect (screen px),
+    /// file path, name as shown, the extension the label hides, scale.
+    /// None for items that are not files (This PC, Recycle Bin).
+    fn rename_target(&self, i: usize) -> Option<(RECT, String, String, String, f32)> {
+        let it = self.desk_items.get(i)?;
+        let path = std::path::Path::new(&it.target);
+        if !path.exists() {
+            return None;
+        }
+        let fname = path.file_name()?.to_string_lossy().into_owned();
+        let hidden_ext = fname.strip_prefix(it.name.as_str()).unwrap_or("").to_string();
+        let g = self.desk_grid.get();
+        let slot = *self.desk_slots(&g).get(i)?;
+        let (x, y) = g.origin(slot);
+        let ip = crate::draw::icon_px(self.settings.icon_size);
+        let sc = self.mon_scale(0);
+        let mut wr = RECT::default();
+        unsafe {
+            GetWindowRect(*self.desktops.first()?, &mut wr).ok()?;
+        }
+        let px = |v: f32| (v * sc).round() as i32;
+        let rect = RECT {
+            left: wr.left + px(x + 2.0),
+            top: wr.top + px(y + ip + 8.0),
+            right: wr.left + px(x + g.cw - 8.0),
+            bottom: wr.top + px(y + ip + 8.0 + 24.0),
+        };
+        Some((rect, it.target.clone(), it.name.clone(), hidden_ext, sc))
+    }
+
     fn screen_pt(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
         let mut p = POINT { x, y };
         unsafe {
@@ -1774,9 +1841,31 @@ impl App {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), id);
                     }
-                    self.desk_items = programs::desktop_items();
-                    self.desk_sel = None;
-                    return (Some(LRESULT(0)), vec![Cmd::RedrawAll]);
+                    let items = programs::desktop_items();
+                    let same = items.len() == self.desk_items.len()
+                        && items.iter().zip(&self.desk_items).all(|(a, b)| a.target == b.target && a.name == b.name);
+                    if same {
+                        return (Some(LRESULT(0)), vec![]);
+                    }
+                    // the one item a recent New command added goes straight to rename
+                    let added: Vec<usize> = items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, it)| !self.desk_items.iter().any(|o| o.target == it.target))
+                        .map(|(i, _)| i)
+                        .collect();
+                    let sel = self.desk_sel.and_then(|i| self.desk_items.get(i)).map(|d| d.target.clone());
+                    safety::log(&format!("desktop: {} -> {} items, new: {:?}", self.desk_items.len(), items.len(),
+                        added.iter().map(|&i| items[i].name.as_str()).collect::<Vec<_>>()));
+                    self.desk_items = items;
+                    self.desk_sel = sel.and_then(|t| self.desk_items.iter().position(|d| d.target == t));
+                    self.drag = None;
+                    let mut cmds = vec![Cmd::RedrawAll];
+                    if self.rename_new.take().is_some_and(|t| t.elapsed().as_secs() < 10) && added.len() == 1 {
+                        self.desk_sel = Some(added[0]);
+                        cmds.push(Cmd::Rename(added[0]));
+                    }
+                    return (Some(LRESULT(0)), cmds);
                 }
                 if id == tasks::TIMER_TASKS {
                     unsafe {
@@ -1859,6 +1948,13 @@ impl App {
                 }
                 self.launcher_mon = m;
                 (Some(LRESULT(0)), vec![Cmd::ToggleLauncher])
+            }
+            deskwatch::WM_DESK_CHANGED => {
+                // a burst of changes (copying many files) becomes one re-read
+                unsafe {
+                    SetTimer(Some(self.ctrl), TIMER_DESK, 300, None);
+                }
+                (Some(LRESULT(0)), vec![])
             }
             WM_PROGRAMS => {
                 if let Some(p) = PROGRAMS.lock().unwrap().take() {
@@ -2032,6 +2128,10 @@ impl App {
             }
             WM_RBUTTONUP => {
                 let hit = self.hit_at(h, x, y).unwrap_or(Hit::Background);
+                if kind == Kind::Desktop && hit == Hit::Background {
+                    let (sx, sy) = Self::screen_pt(hwnd, x, y);
+                    return (Some(LRESULT(0)), vec![Cmd::HideLauncher, Cmd::DeskBgMenu(sx, sy)]);
+                }
                 if let (Kind::Desktop, Hit::DeskIcon(i)) = (kind, &hit) {
                     self.desk_sel = Some(*i);
                     let (sx, sy) = Self::screen_pt(hwnd, x, y);

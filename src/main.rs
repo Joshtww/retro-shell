@@ -1,12 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod deskwatch;
 mod draw;
 mod fullscreen;
 mod gfx;
 mod icons;
 mod monitors;
 mod programs;
+mod rename;
 mod safety;
 mod settings;
 mod shellmenu;

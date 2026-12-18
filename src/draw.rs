@@ -187,7 +187,7 @@ fn start_logo(cv: &Canvas, x: f32, y: f32) {
     cv.fill_circle(x + 11.0, y + 7.0, 2.2, hex(0xf0a23a));
 }
 
-fn icon_px(sz: IconSize) -> f32 {
+pub(crate) fn icon_px(sz: IconSize) -> f32 {
     match sz {
         IconSize::Small => 32.0,
         IconSize::Medium => 40.0,

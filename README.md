@@ -32,8 +32,10 @@ This produces `target\release\retro-shell.exe`, a single exe of about 600 KB. It
 - Start / launcher: type to search, use ↑/↓ and Enter to launch, and Esc to close.
 - **Pinned apps:** right-click any app in the launcher (pinned, All Programs, search result or Recent), or a pin in the Calm/Dusk dock: Open, Pin to Start / Unpin from Start, Move up/down (Classic) or left/right (Calm, Dusk), and Reset pinned apps. Start holds up to 8 pins; the docks show the first 4. Pins are saved in `settings.json`; until you change them, a default set is used.
 - Desktop: click to select, double-click to open. **Drag** an icon to any grid slot; dropping it on another icon swaps the two. Positions are saved in `settings.json` and kept across themes.
-- Right-click a desktop icon for Explorer's own menu of that item (Open, Cut, Copy, Delete, Properties, Send to, apps' entries…; Shift+right-click adds extended verbs). The desktop re-reads its folder 1.5 s after a command.
-- Right-click empty desktop (or Start) for Settings, Refresh desktop, Arrange icons by name (forgets dragged positions), Back to Windows and Exit.
+- Right-click a desktop icon for Explorer's own menu of that item (Open, Cut, Copy, Rename, Delete, Properties, Send to, apps' entries…; Shift+right-click adds extended verbs).
+- **Rename** opens a box over the icon's label with the name selected (without its extension). Enter or clicking elsewhere renames; Esc cancels. Shortcuts keep their hidden `.lnk`/`.url`. Items on the Public desktop need admin rights to rename, and the box then shows Windows' error.
+- Right-click empty desktop for Explorer's desktop menu (New, Paste, Paste shortcut, Undo, Display settings, Personalize, apps' entries) followed by ours: Settings, Refresh desktop, Arrange icons by name (forgets dragged positions), Back to Windows and Exit. An item made with New opens straight in the rename box. Right-clicking Start shows only our entries.
+- The desktop watches both Desktop folders (yours and Public): files added, removed or renamed by any app appear within a moment.
 - Gear icon (tray or launcher): opens Settings, with Theme, Scale, Desktop icon size, Accent and Start with Windows. Settings are saved to `%LOCALAPPDATA%\RetroShell\settings.json`.
 
 ### Multiple monitors
@@ -99,7 +101,9 @@ If Explorer drops the space it reserves for our bars (seen now and then after Ct
 | `src/icons.rs` | async icon extraction (worker threads, never on the UI thread) |
 | `src/monitors.rs` | display enumeration (primary first) and window → monitor lookup |
 | `src/fullscreen.rs` | per-monitor fullscreen detection |
-| `src/shellmenu.rs` | Explorer's context menu for a desktop item (IContextMenu, with submenu messages forwarded) |
+| `src/shellmenu.rs` | Explorer's context menus: a desktop item's, and the desktop background's merged with ours |
+| `src/deskwatch.rs` | watches the Desktop folders and tells the desktop to re-read them |
+| `src/rename.rs` | inline rename box for desktop items |
 | `src/winkey.rs` | low-level keyboard hook: a lone Win tap opens our launcher, Windows Start is masked |
 | `src/tray.rs` | notification area host: owns a `Shell_TrayWnd`, forwards to Explorer, sends clicks to apps |
 | `src/tasks.rs` | Alt-Tab-style window list with WinEvent hooks |
@@ -107,5 +111,5 @@ If Explorer drops the space it reserves for our bars (seen now and then after Ct
 
 ## Known gaps (Stage 2)
 
-- **Desktop:** the desktop doesn't watch its folder (files added by other apps appear after Refresh), there is no menu for empty space beyond ours (New, Paste), and Rename from an icon's menu does nothing (Explorer renames in place, which our desktop can't host).
+- **Desktop:** Explorer's View and Sort by submenus are missing from the background menu (they belong to Explorer's own folder view). There is no F2 or Delete key on a selected icon: use its menu.
 - **Launcher:** pins can't be reordered by dragging (use the menu).

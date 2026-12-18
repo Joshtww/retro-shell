@@ -59,7 +59,9 @@ pub fn show(owner: HWND, parse_name: &str, x: i32, y: i32) -> Option<String> {
             let folder: IShellFolder = SHBindToParent(pidl, Some(&mut child)).ok()?;
             let cm: IContextMenu = folder.GetUIObjectOf(owner, &[child as *const _], None).ok()?;
             let menu = CreatePopupMenu().ok()?;
-            let mut flags = CMF_NORMAL;
+            // CANRENAME: Explorer only offers Rename to hosts that say they can
+            // (we do, with rename.rs)
+            let mut flags = CMF_NORMAL | CMF_CANRENAME;
             if GetKeyState(0x10) < 0 {
                 flags |= CMF_EXTENDEDVERBS; // Shift+right-click: extended verbs, as in Explorer
             }
@@ -74,22 +76,12 @@ pub fn show(owner: HWND, parse_name: &str, x: i32, y: i32) -> Option<String> {
             let mut verb = String::new();
             if id >= FIRST {
                 let off = (id - FIRST) as usize;
-                let mut buf = [0u16; 64];
-                if cm.GetCommandString(off, GCS_VERBW, None, PSTR(buf.as_mut_ptr() as *mut u8), buf.len() as u32).is_ok() {
-                    let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
-                    verb = String::from_utf16_lossy(&buf[..n]);
+                verb = verb_of(&cm, off);
+                // Explorer's rename needs a folder view to host it: the caller
+                // opens our own rename box instead (rename.rs)
+                if !verb.eq_ignore_ascii_case("rename") {
+                    invoke(&cm, owner, off, x, y, None);
                 }
-                let info = CMINVOKECOMMANDINFOEX {
-                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-                    fMask: CMIC_MASK_UNICODE_ | CMIC_MASK_PTINVOKE,
-                    hwnd: owner,
-                    lpVerb: PCSTR(off as *const u8),
-                    lpVerbW: PCWSTR(off as *const u16),
-                    nShow: SW_SHOWNORMAL.0,
-                    ptInvoke: POINT { x, y },
-                    ..Default::default()
-                };
-                let _ = cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
             }
             OPEN.with(|o| *o.borrow_mut() = None);
             let _ = DestroyMenu(menu);
@@ -97,5 +89,83 @@ pub fn show(owner: HWND, parse_name: &str, x: i32, y: i32) -> Option<String> {
         })();
         CoTaskMemFree(Some(pidl as *const _));
         result
+    }
+}
+
+unsafe fn verb_of(cm: &IContextMenu, off: usize) -> String {
+    let mut buf = [0u16; 64];
+    if cm.GetCommandString(off, GCS_VERBW, None, PSTR(buf.as_mut_ptr() as *mut u8), buf.len() as u32).is_ok() {
+        let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        return String::from_utf16_lossy(&buf[..n]);
+    }
+    String::new()
+}
+
+unsafe fn invoke(cm: &IContextMenu, owner: HWND, off: usize, x: i32, y: i32, dir: Option<&[u16]>) {
+    let info = CMINVOKECOMMANDINFOEX {
+        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+        fMask: CMIC_MASK_UNICODE_ | CMIC_MASK_PTINVOKE,
+        hwnd: owner,
+        lpVerb: PCSTR(off as *const u8),
+        lpVerbW: PCWSTR(off as *const u16),
+        lpDirectoryW: dir.map(|d| PCWSTR(d.as_ptr())).unwrap_or(PCWSTR::null()),
+        nShow: SW_SHOWNORMAL.0,
+        ptInvoke: POINT { x, y },
+        ..Default::default()
+    };
+    let _ = cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
+}
+
+/// What was chosen in the desktop background menu.
+pub enum BgPick {
+    /// One of the caller's own entries (its id).
+    Ours(u32),
+    /// An Explorer command, already run (its verb, possibly empty).
+    Shell(String),
+    None,
+}
+
+/// First id of the caller's own entries in the background menu.
+const OURS: u32 = 0x8000;
+
+/// The desktop background menu: Explorer's (New, Paste, Paste shortcut,
+/// Undo, display/personalize entries...) followed by the caller's own entries
+/// (`ours`, id 0 = separator). `desktop_dir` is where New/Paste create items.
+pub fn show_background(owner: HWND, x: i32, y: i32, ours: &[(u32, &str)], desktop_dir: &str) -> BgPick {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return BgPick::None };
+        let cm: Option<IContextMenu> = SHGetDesktopFolder()
+            .ok()
+            .and_then(|desk| desk.CreateViewObject::<IContextMenu>(owner).ok())
+            .filter(|cm| cm.QueryContextMenu(menu, 0, FIRST, LAST, CMF_NORMAL).is_ok());
+        if cm.is_some() && GetMenuItemCount(Some(menu)) > 0 {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        for (id, text) in ours {
+            if *id == 0 {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            } else {
+                let t: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+                let _ = AppendMenuW(menu, MF_STRING, (OURS + id) as usize, PCWSTR(t.as_ptr()));
+            }
+        }
+        OPEN.with(|o| *o.borrow_mut() = cm.clone());
+        let _ = SetForegroundWindow(owner);
+        let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, owner, None).0 as u32;
+        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        let pick = if id > OURS {
+            BgPick::Ours(id - OURS)
+        } else if let (true, Some(cm)) = (id >= FIRST, cm.as_ref()) {
+            let off = (id - FIRST) as usize;
+            let verb = verb_of(cm, off);
+            let dir: Vec<u16> = desktop_dir.encode_utf16().chain(Some(0)).collect();
+            invoke(cm, owner, off, x, y, Some(&dir));
+            BgPick::Shell(verb)
+        } else {
+            BgPick::None
+        };
+        OPEN.with(|o| *o.borrow_mut() = None);
+        let _ = DestroyMenu(menu);
+        pick
     }
 }
