@@ -51,6 +51,8 @@ pub struct Settings {
     pub desk_icons_hidden: bool,
     /// Picture shown in the Start menu; None = the Windows account picture.
     pub avatar: Option<String>,
+    /// Picture for the Classic start button; None = Retro Shell's logo.
+    pub start_logo: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -76,6 +78,7 @@ impl Default for Settings {
             desk_sort: DeskSort::Name,
             desk_icons_hidden: false,
             avatar: None,
+            start_logo: None,
         }
     }
 }
@@ -126,9 +129,13 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("RetroShell");
 
 pub fn apply_autostart(on: bool) {
+    set_autostart_path(on, &std::env::current_exe().unwrap_or_default());
+}
+
+/// Start `exe` at sign-in (or stop doing so).
+pub fn set_autostart_path(on: bool, exe: &std::path::Path) {
     unsafe {
         if on {
-            let exe = std::env::current_exe().unwrap_or_default();
             let cmd = format!("\"{}\"", exe.display());
             let w: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
             let _ = RegSetKeyValueW(

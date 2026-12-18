@@ -584,9 +584,15 @@ impl App {
         dc.cv.line(1.0, 1.0, sr.right() - rad, 1.0, hexa(0xffffff, if open { 0.15 } else { 0.45 }), 1.0);
         let dy = if open { 1.0 } else { 0.0 };
         let ls = (lh * 0.6).min(24.0);
-        start_logo(dc.cv, 10.0, (lh - ls) / 2.0 + dy, ls);
+        // Retro Shell's mark, or a picture the user chose (right-click Start)
+        let fs_ = ls * 1.2;
+        let custom = self.settings.start_logo.as_deref().and_then(|p| icons::picture(p, dc.px(fs_) as u32, false));
+        match custom {
+            Some(ic) => dc.cv.icon(&ic, R::new(7.0, (lh - fs_) / 2.0 + dy, fs_, fs_)),
+            None => start_logo(dc.cv, 7.0 + (fs_ - ls) / 2.0, (lh - ls) / 2.0 + dy, ls),
+        }
         let sf = Font::new(fam, (lh * 0.55).min(22.0), 700).italic();
-        let tr = R::new(16.0 + ls, dy, sr.w - ls - 16.0, lh);
+        let tr = R::new(14.0 + ls * 1.2, dy, sr.w - ls * 1.2 - 14.0, lh);
         dc.cv.text("start", R::new(tr.x + 1.5, tr.y + 1.5, tr.w, tr.h), &sf, hexa(0x0c3a0a, 0.85), Align::Left);
         dc.cv.text("start", tr, &sf, hex(0xffffff), Align::Left);
         dc.hit(sr, Hit::Start);
@@ -608,6 +614,9 @@ impl App {
             dc.cv.fill_rr(gr, 4.0, hexa(0xffffff, 0.2));
         }
         glyph_gear(dc.cv, gr.x + 12.0, gr.y + 12.0, 7.0, hex(0xffffff));
+        if self.update_available() {
+            dc.cv.fill_circle(gr.right() - 3.0, gr.y + 4.0, 3.5, hex(0xff8c1a)); // update waiting
+        }
         dc.hit(gr, Hit::SettingsBtn);
         dc.cv.text(&clock, R::new(tr.x + 42.0 + iw, 0.0, tw + 4.0, lh), &cf, hex(0xffffff), Align::Left);
 
@@ -759,6 +768,9 @@ impl App {
             dc.cv.fill_rr(gr, 10.0, hexa(CALM_INK, 0.07));
         }
         glyph_gear(dc.cv, gr.x + 18.0, gr.y + 18.0, 8.0, ink);
+        if self.update_available() {
+            dc.cv.fill_circle(gr.right() - 3.0, gr.y + 4.0, 3.5, hex(0xff8c1a)); // update waiting
+        }
         dc.hit(gr, Hit::SettingsBtn);
         dc.cv.text(&clock, R::new(pill.x + 54.0 + iw, pill.y, tw + 4.0, 64.0), &cf, ink, Align::Left);
     }
@@ -785,6 +797,9 @@ impl App {
             dc.cv.fill_rr(gr, 8.0, hexa(0xffffff, 0.12));
         }
         glyph_gear(dc.cv, gr.x + 14.0, gr.y + 14.0, 7.0, hex(DUSK_TEXT));
+        if self.update_available() {
+            dc.cv.fill_circle(gr.right() - 3.0, gr.y + 4.0, 3.5, hex(0xff8c1a)); // update waiting
+        }
         dc.hit(gr, Hit::SettingsBtn);
     }
 
@@ -1296,6 +1311,39 @@ impl App {
         y += 72.0;
         let on = self.settings.start_with_windows;
         row(dc, y, "START WITH WINDOWS", &[("Off".into(), Hit::Autostart(false), !on), ("On".into(), Hit::Autostart(true), on)]);
+        y += 72.0;
+
+        // updates: status text, then one button
+        use crate::app::UpdState;
+        let v = crate::update::VERSION;
+        let installed = crate::install::is_installed_copy();
+        let (status, button): (String, Option<(String, Hit)>) = match &self.upd {
+            UpdState::Idle => (format!("Version {v}"), Some(("Check for updates".into(), Hit::CheckUpdates))),
+            UpdState::Checking => (format!("Version {v} · checking…"), None),
+            UpdState::UpToDate => (format!("Version {v} · up to date"), Some(("Check again".into(), Hit::CheckUpdates))),
+            UpdState::Available(u) if installed => (format!("Version {v} · {} is available", u.version), Some((format!("Install {}", u.version), Hit::InstallUpdate))),
+            UpdState::Available(u) => (format!("Version {v} · {} is out (this copy isn't installed)", u.version), Some(("Download page".into(), Hit::ReleasesPage))),
+            UpdState::Installing => (format!("Version {v} · installing the update…"), None),
+            UpdState::Failed(e) => (format!("Version {v} · {e}"), Some(("Try again".into(), Hit::CheckUpdates))),
+        };
+        dc.cv.text("UPDATES", R::new(24.0, y, 300.0, 18.0), &lf, fg2, Align::Left);
+        let mut bx = 24.0;
+        if let Some((label, h)) = button {
+            let w = dc.cv.measure(&label, &cf) + 28.0;
+            let r = R::new(bx, y + 24.0, w, 32.0);
+            let primary = h == Hit::InstallUpdate;
+            if primary {
+                dc.cv.fill_rr(r, rad, sel);
+            } else {
+                let c = if dc.hov(&h) { chip.over(if t == ThemeKind::Dusk { hex(0x2a3150) } else { hex(0xdcd6ca) }) } else { chip };
+                dc.cv.fill_rr(r, rad, c);
+                dc.cv.stroke_rr(r, rad, chip_border, 1.0);
+            }
+            dc.cv.text(&label, r, &cf, if primary { sel_fg } else { fg }, Align::Center);
+            dc.hit(r, h);
+            bx += w + 12.0;
+        }
+        dc.cv.text(&status, R::new(bx, y + 24.0, lw - bx - 24.0, 32.0), &cf, fg2, Align::Left);
         y += 80.0;
         dc.cv.fill(R::new(24.0, y - 8.0, lw - 48.0, 1.0), chip_border);
         dc.cv.text_wrap(

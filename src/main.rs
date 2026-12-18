@@ -6,6 +6,7 @@ mod draw;
 mod fullscreen;
 mod gfx;
 mod icons;
+mod install;
 mod monitors;
 mod programs;
 mod rename;
@@ -15,6 +16,7 @@ mod shellmenu;
 mod tasks;
 mod theme;
 mod tray;
+mod update;
 mod winkey;
 
 use windows::core::*;
@@ -61,16 +63,89 @@ fn main() {
             }
             return;
         }
+        Some("--install") => {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            match install::install() {
+                Ok(()) => {
+                    let _ = std::process::Command::new(install::installed_exe()).spawn();
+                }
+                Err(e) => eprintln!("install failed: {e}"),
+            }
+            return;
+        }
+        Some("--uninstall") => {
+            install::uninstall();
+            return;
+        }
+        Some("--release-keygen") => {
+            match update::keygen() {
+                Ok(s) => println!("{s}"),
+                Err(e) => eprintln!("{e}"),
+            }
+            return;
+        }
+        Some("--release-sign") => {
+            match (args.get(2), args.get(3)) {
+                (Some(exe), Some(ver)) => match update::sign(exe, ver) {
+                    Ok(out) => println!("signed: {out}"),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                },
+                _ => eprintln!("usage: --release-sign <exe> <version>"),
+            }
+            return;
+        }
+        Some("--release-verify") => {
+            let ok = matches!((args.get(2), args.get(3)), (Some(e), Some(v)) if update::verify_file(e, v));
+            println!("{}", if ok { "signature OK" } else { "signature BAD" });
+            std::process::exit(if ok { 0 } else { 1 });
+        }
+        Some("--check-update") => {
+            match update::check() {
+                Ok(Some(u)) => println!("update available: {}", u.version),
+                Ok(None) => println!("up to date ({})", update::VERSION),
+                Err(e) => println!("check failed: {e}"),
+            }
+            return;
+        }
+        Some("--version") => {
+            println!("{}", update::VERSION);
+            return;
+        }
         Some("--help") | Some("-h") => {
-            println!("retro-shell [--restore | --exit]\n  Ctrl+Win+T toggles shell / normal Windows.\n  --restore  bring the Windows taskbar back and exit.");
+            println!("retro-shell [--restore | --exit | --install | --uninstall | --version]\n  Ctrl+Win+T toggles shell / normal Windows.\n  --restore  bring the Windows taskbar back and exit.");
             return;
         }
         _ => {}
     }
 
-    // Single instance.
+    // The setup download: offer to install rather than run from Downloads.
+    if install::looks_like_setup() && !install::is_installed_copy() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        install::run_setup();
+        return;
+    }
+
+    // Single instance. Right after an update the old copy may still be
+    // closing: wait for it rather than refuse.
+    let updated = args.iter().any(|a| a == "--updated");
     unsafe {
-        let m = CreateMutexW(None, true, safety::INSTANCE_MUTEX);
+        let mut m = CreateMutexW(None, true, safety::INSTANCE_MUTEX);
+        let mut tries = 0;
+        while updated && tries < 50 && m.as_ref().is_ok() && GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(h) = m {
+                let _ = CloseHandle(h);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            tries += 1;
+            m = CreateMutexW(None, true, safety::INSTANCE_MUTEX);
+        }
         if m.is_err() || GetLastError() == ERROR_ALREADY_EXISTS {
             MessageBoxW(None, w!("Retro Shell is already running.\nCtrl+Win+T toggles it."), w!("Retro Shell"), MB_OK | MB_ICONINFORMATION);
             return;
@@ -98,7 +173,11 @@ fn main() {
     if args.iter().any(|a| a == "--panic-test") {
         app::PANIC_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    safety::log("start");
+    safety::log(&format!("start {}{}", update::VERSION, if updated { " (just updated)" } else { "" }));
+    if install::is_installed_copy() {
+        install::register(); // keeps the version in Settings > Apps current
+        std::thread::spawn(update::cleanup_old);
+    }
     safety::spawn_watchdog();
 
     let code = std::panic::catch_unwind(app::run).unwrap_or(1);

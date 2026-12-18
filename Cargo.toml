@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 windows-numerics = "0.3.1"
 
 [dependencies.windows]
@@ -42,6 +43,8 @@ features = [
   "Win32_Storage_EnhancedStorage",
   "Win32_System_Shutdown",
   "Win32_System_Power",
+  "Win32_Networking_WinHttp",
+  "Win32_Security_Cryptography",
   "Win32_System_WindowsProgramming",
   "Win32_System_DataExchange",
 ]

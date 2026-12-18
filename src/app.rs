@@ -34,12 +34,33 @@ use crate::shellmenu;
 use crate::{deskwatch, rename};
 use crate::tasks::{self, Task};
 use crate::tray;
+use crate::update;
 use crate::winkey;
 
 pub const WM_APPBAR: u32 = WM_APP + 1;
 pub const WM_PROGRAMS: u32 = WM_APP + 2;
 pub const WM_REPAINT: u32 = WM_APP + 3;
 pub const WM_EXIT_REQ: u32 = WM_APP + 4;
+/// An update check or install finished (result in UPDATE_RESULT).
+pub const WM_UPDATE: u32 = WM_APP + 30;
+
+/// Where the update check / install stands (shown in Settings).
+#[derive(Clone, Debug)]
+pub enum UpdState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(update::Update),
+    Installing,
+    Failed(String),
+}
+
+enum UpdMsg {
+    Checked(std::result::Result<Option<update::Update>, String>, bool),
+    Applied(std::result::Result<std::path::PathBuf, String>),
+}
+
+static UPDATE_RESULT: std::sync::Mutex<Option<UpdMsg>> = std::sync::Mutex::new(None);
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const HOTKEY_TOGGLE: i32 = 1;
 const TIMER_CLOCK: usize = 1;
@@ -106,6 +127,10 @@ pub enum Hit {
     /// The Start menu's user picture (click: choose one).
     Avatar,
     ExitShell,
+    CheckUpdates,
+    InstallUpdate,
+    /// Settings: open the releases page (copies that aren't installed).
+    ReleasesPage,
     /// Start menu power button: Sleep / Restart / Shut down.
     Power,
     BackToWindows,
@@ -194,6 +219,9 @@ pub enum Cmd {
     LogOff,
     /// The power menu at the cursor (Sleep, Restart, Shut down).
     PowerMenu,
+    /// Look for an update (true: asked for in Settings, so report errors).
+    CheckUpdates(bool),
+    InstallUpdate,
     RedrawAll,
     /// New fullscreen state per monitor: hide/show that monitor's bars.
     Fullscreen(Vec<bool>),
@@ -283,6 +311,9 @@ pub struct App {
     pub user: String,
     /// Windows account picture, looked up once at start.
     pub account_pic: Option<String>,
+    pub upd: UpdState,
+    upd_checked: Option<Instant>,
+    started: Instant,
 }
 
 thread_local! {
@@ -595,6 +626,9 @@ pub fn run() -> i32 {
         task_shown: RefCell::new(HashMap::new()),
         user: std::env::var("USERNAME").unwrap_or_else(|_| "User".into()),
         account_pic: programs::account_picture(),
+        upd: UpdState::Idle,
+        upd_checked: None,
+        started: Instant::now(),
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
 
@@ -860,6 +894,50 @@ fn run_cmd(c: Cmd) {
             }
         },
         Cmd::PowerMenu => power_menu(),
+        Cmd::CheckUpdates(manual) => {
+            let Some(ctrl) = with_app(|a| {
+                a.upd_checked = Some(Instant::now());
+                if manual {
+                    a.upd = UpdState::Checking;
+                }
+                a.ctrl
+            }) else {
+                return;
+            };
+            redraw_all();
+            let h = ctrl.0 as isize;
+            std::thread::spawn(move || {
+                let r = update::check();
+                *UPDATE_RESULT.lock().unwrap() = Some(UpdMsg::Checked(r, manual));
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(h as *mut _)), WM_UPDATE, WPARAM(0), LPARAM(0));
+                }
+            });
+        }
+        Cmd::InstallUpdate => {
+            let Some((ctrl, u)) = with_app(|a| {
+                let u = match &a.upd {
+                    UpdState::Available(u) => Some(u.clone()),
+                    _ => None,
+                };
+                if u.is_some() {
+                    a.upd = UpdState::Installing;
+                }
+                (a.ctrl, u)
+            }) else {
+                return;
+            };
+            let Some(u) = u else { return };
+            redraw_all();
+            let h = ctrl.0 as isize;
+            std::thread::spawn(move || {
+                let r = update::download_and_apply(&u);
+                *UPDATE_RESULT.lock().unwrap() = Some(UpdMsg::Applied(r));
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(h as *mut _)), WM_UPDATE, WPARAM(0), LPARAM(0));
+                }
+            });
+        }
         Cmd::Fullscreen(fs) => apply_fullscreen(&fs),
     }
 }
@@ -1176,7 +1254,7 @@ fn show_launcher() {
 }
 
 fn settings_size(scale: f32) -> (i32, i32) {
-    let (cw, ch) = ((500.0 * scale).round() as i32, (480.0 * scale).round() as i32);
+    let (cw, ch) = ((500.0 * scale).round() as i32, (552.0 * scale).round() as i32);
     let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
     unsafe {
         let _ = AdjustWindowRectEx(&mut rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, false, WINDOW_EX_STYLE(0));
@@ -1358,36 +1436,38 @@ fn hide_tip() {
     }
 }
 
-/// Open / pin / unpin / reorder one program.
+/// Ask for a picture file (None: cancelled).
+fn pick_picture(title: &str) -> Option<String> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let specs = [
+            COMDLG_FILTERSPEC { pszName: w!("Pictures"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff;*.ico") },
+            COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
+        ];
+        dlg.SetFileTypes(&specs).ok()?;
+        dlg.SetTitle(PCWSTR(t.as_ptr())).ok()?;
+        if let Some(dir) = programs::known_folder(&FOLDERID_Pictures) {
+            let d: Vec<u16> = dir.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(d.as_ptr()), None) {
+                let _ = dlg.SetFolder(&item);
+            }
+        }
+        dlg.Show(None).ok()?; // cancelled -> Err
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+}
+
 /// Ask for a picture file and use it in the Start menu (saved in settings).
 fn choose_avatar() {
     run_cmd(Cmd::HideLauncher);
-    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
-    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    let picked = unsafe {
-        (|| -> Option<String> {
-            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            let specs = [
-                COMDLG_FILTERSPEC { pszName: w!("Pictures"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff") },
-                COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
-            ];
-            dlg.SetFileTypes(&specs).ok()?;
-            dlg.SetTitle(w!("Choose your Start menu picture")).ok()?;
-            if let Some(dir) = programs::known_folder(&FOLDERID_Pictures) {
-                let d: Vec<u16> = dir.to_string_lossy().encode_utf16().chain(Some(0)).collect();
-                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(d.as_ptr()), None) {
-                    let _ = dlg.SetFolder(&item);
-                }
-            }
-            dlg.Show(None).ok()?; // cancelled -> Err
-            let item = dlg.GetResult().ok()?;
-            let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            let s = p.to_string().ok();
-            CoTaskMemFree(Some(p.0 as *const _));
-            s
-        })()
-    };
-    if let Some(path) = picked {
+    if let Some(path) = pick_picture("Choose your Start menu picture") {
         safety::log(&format!("start menu picture: {path}"));
         with_app(|a| {
             a.settings.avatar = Some(path);
@@ -1397,6 +1477,19 @@ fn choose_avatar() {
     }
 }
 
+/// Classic start button: use a picture of the user's own as its logo.
+fn choose_start_logo() {
+    if let Some(path) = pick_picture("Choose a logo for the start button") {
+        safety::log(&format!("start button logo: {path}"));
+        with_app(|a| {
+            a.settings.start_logo = Some(path);
+            a.settings.save();
+        });
+        redraw_bars();
+    }
+}
+
+/// Open / pin / unpin / reorder one program.
 fn pin_menu(p: usize, x: i32, y: i32, owner: HWND) {
     let Some((pos, n, list)) = with_app(|a| (a.pins.iter().position(|&q| q == p), a.pins.len(), a.settings.theme == ThemeKind::Classic))
     else {
@@ -1545,7 +1638,17 @@ fn desk_top_items(s: &Settings) -> Vec<shellmenu::TopItem> {
 }
 
 fn shell_menu(x: i32, y: i32) {
-    shell_action(popup(SHELL_ITEMS, x, y));
+    let (classic, custom) =
+        with_app(|a| (a.settings.theme == ThemeKind::Classic, a.settings.start_logo.is_some())).unwrap_or((false, false));
+    let mut items: Vec<(u32, &str)> = SHELL_ITEMS.to_vec();
+    if classic {
+        items.push((0, ""));
+        items.push((6, "Choose start button logo…"));
+        if custom {
+            items.push((7, "Use the Retro Shell logo"));
+        }
+    }
+    shell_action(popup(&items, x, y));
 }
 
 fn shell_action(id: u32) {
@@ -1564,6 +1667,14 @@ fn shell_action(id: u32) {
                 a.settings.save();
             });
             redraw_all();
+        }
+        6 => choose_start_logo(),
+        7 => {
+            with_app(|a| {
+                a.settings.start_logo = None;
+                a.settings.save();
+            });
+            redraw_bars();
         }
         104 => {
             with_app(|a| {
@@ -1673,6 +1784,23 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Look for updates 30 s after start, then twice a day.
+    fn update_due(&mut self) -> Option<Cmd> {
+        let due = match self.upd_checked {
+            None => self.started.elapsed().as_secs() >= 30,
+            Some(t) => t.elapsed().as_secs() >= 12 * 3600,
+        };
+        if due && !matches!(self.upd, UpdState::Checking | UpdState::Installing | UpdState::Available(_)) {
+            self.upd_checked = Some(Instant::now());
+            return Some(Cmd::CheckUpdates(false));
+        }
+        None
+    }
+
+    pub fn update_available(&self) -> bool {
+        matches!(self.upd, UpdState::Available(_))
     }
 
     /// Explorer's own TaskbarCreated broadcast does not always reach us (seen
@@ -2000,6 +2128,11 @@ impl App {
             Hit::Search => {}
             Hit::Avatar => cmds.push(Cmd::ChooseAvatar),
             Hit::ExitShell => cmds.push(Cmd::Exit),
+            Hit::CheckUpdates => cmds.push(Cmd::CheckUpdates(true)),
+            Hit::InstallUpdate => cmds.push(Cmd::InstallUpdate),
+            Hit::ReleasesPage => {
+                cmds.push(Cmd::Launch(format!("https://github.com/{}/releases/latest", update::REPO), String::new()))
+            }
             Hit::Power => cmds.push(Cmd::PowerMenu),
             Hit::BackToWindows => {
                 cmds.push(Cmd::HideLauncher);
@@ -2208,7 +2341,7 @@ impl App {
                         }
                     }
                     let fs = self.check_fullscreen();
-                    let fix = self.explorer_watch().or_else(|| self.check_reservation());
+                    let fix = self.explorer_watch().or_else(|| self.check_reservation()).or_else(|| self.update_due());
                     {
                         // cheap; also catches windows moved between monitors by keyboard
                         self.refresh_tasks();
@@ -2237,6 +2370,38 @@ impl App {
                 (Some(LRESULT(0)), vec![])
             }
             WM_EXIT_REQ if kind == Kind::Controller => (Some(LRESULT(0)), vec![Cmd::Exit]),
+            WM_UPDATE if kind == Kind::Controller => {
+                let msg = UPDATE_RESULT.lock().unwrap().take();
+                let cmds = match msg {
+                    Some(UpdMsg::Checked(Ok(Some(u)), _)) => {
+                        safety::log(&format!("update: {} available", u.version));
+                        self.upd = UpdState::Available(u);
+                        vec![Cmd::RedrawAll]
+                    }
+                    Some(UpdMsg::Checked(Ok(None), _)) => {
+                        safety::log("update: up to date");
+                        self.upd = UpdState::UpToDate;
+                        vec![Cmd::RedrawAll]
+                    }
+                    Some(UpdMsg::Checked(Err(e), manual)) => {
+                        safety::log(&format!("update check failed: {e}"));
+                        self.upd = if manual { UpdState::Failed(e) } else { UpdState::Idle };
+                        vec![Cmd::RedrawAll]
+                    }
+                    Some(UpdMsg::Applied(Ok(exe))) => {
+                        // start the new copy (it waits for us to go) and leave
+                        let _ = std::process::Command::new(exe).arg("--updated").spawn();
+                        vec![Cmd::Exit]
+                    }
+                    Some(UpdMsg::Applied(Err(e))) => {
+                        safety::log(&format!("update failed: {e}"));
+                        self.upd = UpdState::Failed(e);
+                        vec![Cmd::RedrawAll]
+                    }
+                    None => vec![],
+                };
+                (Some(LRESULT(0)), cmds)
+            }
             winkey::WM_WINKEY if kind == Kind::Controller => {
                 if !self.shell_on {
                     return (Some(LRESULT(0)), vec![]);
