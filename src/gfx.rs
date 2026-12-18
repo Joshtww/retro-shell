@@ -314,6 +314,28 @@ impl Canvas {
         }
     }
 
+    /// A soft glow: an ellipse of `c` fading to transparent at its edge.
+    pub fn glow(&self, cx: f32, cy: f32, rx: f32, ry: f32, c: C) {
+        unsafe {
+            let st = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: c.d2d() },
+                D2D1_GRADIENT_STOP { position: 0.55, color: c.with_a(c.a * 0.55).d2d() },
+                D2D1_GRADIENT_STOP { position: 1.0, color: c.with_a(0.0).d2d() },
+            ];
+            let Ok(coll) = self.rt.CreateGradientStopCollection(&st, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: Vector2 { X: cx, Y: cy },
+                gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 },
+                radiusX: rx,
+                radiusY: ry,
+            };
+            if let Ok(br) = self.rt.CreateRadialGradientBrush(&props, None, &coll) {
+                let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: rx, radiusY: ry };
+                self.rt.FillEllipse(&e, &br);
+            }
+        }
+    }
+
     pub fn clip(&self, r: R) {
         unsafe { self.rt.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED) }
     }

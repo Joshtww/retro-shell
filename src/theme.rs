@@ -5,10 +5,90 @@ use crate::settings::ThemeKind;
 
 pub const CALM_ACCENTS: [u32; 4] = [0x6e8b77, 0x7a8fa6, 0xb07d62, 0x8a7fa0];
 pub const DUSK_ACCENTS: [u32; 4] = [0x9db4ff, 0x7fd1c7, 0xf2c27b, 0xe8a5b8];
+pub const MIST_ACCENTS: [u32; 4] = [0x5b63d6, 0x2f8f9d, 0xc2557a, 0x3f7d58];
+pub const AURORA_ACCENTS: [u32; 4] = [0x3ee0b4, 0x5aa8ff, 0xff7ab8, 0xb89cff];
 
 pub const CLASSIC_FONT: &str = "Tahoma|Verdana|Segoe UI";
 pub const CALM_FONT: &str = "Inter|Segoe UI Variable Text|Segoe UI";
 pub const DUSK_FONT: &str = "DM Sans|Segoe UI Variable Text|Segoe UI";
+pub const MIST_FONT: &str = "Manrope|Segoe UI Variable Text|Segoe UI";
+pub const AURORA_FONT: &str = "Sora|Segoe UI Variable Display|Segoe UI";
+
+/// Colours of the dock-style themes (Calm, Mist, Aurora): their bottom dock,
+/// launcher, calendar, tooltips and settings share one layout.
+#[derive(Clone, Copy)]
+pub struct Pal {
+    pub dark: bool,
+    /// Main and secondary text.
+    pub ink: u32,
+    pub ink2: u32,
+    /// Panels (dock, tray pill) and how opaque they are over the wallpaper.
+    pub panel: u32,
+    pub panel_a: f32,
+    /// Opaque window background (launcher, calendar, settings).
+    pub window: u32,
+    /// Search field and chips.
+    pub field: u32,
+    /// Selected row / active task.
+    pub sel: u32,
+    /// A chip under the mouse.
+    pub chip_hov: u32,
+    /// Corner radius of the dock and tray pill.
+    pub radius: f32,
+    /// Pinned tiles in the launcher.
+    pub tiles: [u32; 4],
+}
+
+pub const CALM_PAL: Pal = Pal {
+    dark: false,
+    ink: CALM_INK,
+    ink2: CALM_INK2,
+    panel: CALM_PANEL,
+    panel_a: 0.82,
+    window: 0xf8f6f1,
+    field: CALM_GROUND,
+    sel: 0xe7e1d6,
+    chip_hov: 0xdcd6ca,
+    radius: 20.0,
+    tiles: [0xdfe6dc, 0xe4e0ef, 0xefe4d8, 0xdde5ec],
+};
+
+pub const MIST_PAL: Pal = Pal {
+    dark: false,
+    ink: 0x1d2140,
+    ink2: 0x4a4f72,
+    panel: 0xffffff,
+    panel_a: 0.62,
+    window: 0xf5f6fc,
+    field: 0xe9ebf7,
+    sel: 0xe2e5f6,
+    chip_hov: 0xdadef2,
+    radius: 32.0,
+    tiles: [0xe3e5fb, 0xfbe3ee, 0xdff2f3, 0xe7f2df],
+};
+
+pub const AURORA_PAL: Pal = Pal {
+    dark: true,
+    ink: 0xeef1fb,
+    ink2: 0xb6bdd8,
+    panel: 0x10152f,
+    panel_a: 0.66,
+    window: 0x121836,
+    field: 0x1e2546,
+    sel: 0x252d52,
+    chip_hov: 0x2a3358,
+    radius: 22.0,
+    tiles: [0x1f3a4a, 0x2c2a55, 0x1e3350, 0x35284d],
+};
+
+/// The palette of a dock-style theme (Calm's for the others).
+pub fn pal(t: ThemeKind) -> &'static Pal {
+    match t {
+        ThemeKind::Mist => &MIST_PAL,
+        ThemeKind::Aurora => &AURORA_PAL,
+        _ => &CALM_PAL,
+    }
+}
 
 pub const CALM_GROUND: u32 = 0xece7dd;
 pub const CALM_INK: u32 = 0x2b2f2c;
@@ -24,6 +104,8 @@ pub fn font_family(t: ThemeKind) -> &'static str {
         ThemeKind::Classic => CLASSIC_FONT,
         ThemeKind::Calm => CALM_FONT,
         ThemeKind::Dusk => DUSK_FONT,
+        ThemeKind::Mist => MIST_FONT,
+        ThemeKind::Aurora => AURORA_FONT,
     }
 }
 
@@ -100,6 +182,35 @@ pub fn draw_wallpaper(cv: &Canvas, t: ThemeKind, accent: C, w: f32, h: f32, tx: 
             cv.fill(R::new(0.0, 700.0, 1440.0, 200.0), hex(0x161c2e));
             cv.fill_rr(R::new(960.0, 730.0, 90.0, 2.0), 1.0, hexa(0xe9e6ff, 0.35));
             cv.fill_rr(R::new(975.0, 748.0, 60.0, 2.0), 1.0, hexa(0xe9e6ff, 0.25));
+        }
+        ThemeKind::Mist => {
+            // pale ground with large soft colour glows
+            cv.fill(full, hex(0xe8ebf7));
+            cv.glow(260.0, 220.0, 520.0, 420.0, hexa(0xc4cbf6, 0.95));
+            cv.glow(1180.0, 160.0, 480.0, 380.0, hexa(0xf3cde3, 0.9));
+            cv.glow(900.0, 720.0, 620.0, 440.0, accent.with_a(0.42));
+            cv.glow(260.0, 800.0, 460.0, 340.0, hexa(0xc8e8ef, 0.9));
+        }
+        ThemeKind::Aurora => {
+            cv.grad(full, 0.0, (0.0, 0.0), (0.0, 900.0), &[(0.0, hex(0x050817)), (0.7, hex(0x0a1030)), (1.0, hex(0x070b1c))]);
+            // the aurora: two soft bands of light
+            for (x, y, rx, ry, a) in [(180.0, 420.0, 380.0, 120.0, 0.55), (560.0, 330.0, 420.0, 110.0, 0.65), (980.0, 250.0, 460.0, 120.0, 0.6), (1360.0, 310.0, 360.0, 110.0, 0.5)] {
+                cv.glow(x, y, rx, ry, accent.with_a(a));
+            }
+            for (x, y, rx, ry, a) in [(300.0, 560.0, 420.0, 100.0, 0.45), (840.0, 500.0, 460.0, 110.0, 0.5), (1300.0, 470.0, 380.0, 100.0, 0.4)] {
+                cv.glow(x, y, rx, ry, hexa(0x7b5cff, a));
+            }
+            for (x, y, r, o) in [
+                (140.0, 90.0, 1.2, 0.7), (380.0, 150.0, 1.0, 0.6), (620.0, 70.0, 1.4, 0.7), (900.0, 120.0, 1.0, 0.6),
+                (1180.0, 60.0, 1.3, 0.7), (1320.0, 180.0, 1.0, 0.5), (760.0, 200.0, 0.9, 0.5), (260.0, 240.0, 1.0, 0.5),
+                (1040.0, 40.0, 1.0, 0.6), (480.0, 30.0, 0.9, 0.5),
+            ] {
+                cv.fill_circle(x, y, r, hexa(0xffffff, o));
+            }
+            let hills = Path::new()
+                .m(0.0, 760.0).l(180.0, 700.0).l(320.0, 740.0).l(520.0, 680.0).l(720.0, 730.0).l(900.0, 690.0)
+                .l(1100.0, 740.0).l(1280.0, 700.0).l(1440.0, 730.0).l(1440.0, 900.0).l(0.0, 900.0).z().done();
+            cv.fill_path(&hills, hex(0x050815));
         }
     }
 }

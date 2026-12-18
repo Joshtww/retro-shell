@@ -273,7 +273,16 @@ impl App {
                 dc.cv.text(greet, R::new(lw - 48.0 - 600.0, lh - 48.0 - 90.0, 600.0, 60.0), &Font::new(fam, 48.0, 300), hex(DUSK_TEXT), Align::Right);
                 dc.cv.text(&long_date(&st), R::new(lw - 48.0 - 600.0, lh - 48.0 - 26.0, 600.0, 24.0), &Font::new(fam, 16.0, 400), hex(DUSK_TEXT2), Align::Right);
             }
-            ThemeKind::Classic => {}
+            ThemeKind::Mist => {
+                // a frosted card with the time and date
+                let pl = pal(t);
+                let card = R::new(48.0, 44.0, 300.0, 128.0);
+                dc.cv.fill_rr(card, 24.0, hexa(pl.panel, 0.55));
+                dc.cv.stroke_rr(card, 24.0, hexa(0xffffff, 0.8), 1.0);
+                dc.cv.text(&clock24(&st), R::new(card.x + 22.0, card.y + 14.0, 260.0, 64.0), &Font::new(fam, 52.0, 500), hex(pl.ink), Align::Left);
+                dc.cv.text(&long_date(&st), R::new(card.x + 24.0, card.y + 84.0, 260.0, 24.0), &Font::new(fam, 15.0, 500), hex(pl.ink2), Align::Left);
+            }
+            ThemeKind::Classic | ThemeKind::Aurora => {}
         }
 
         // icons (column-major flow), on the primary monitor only
@@ -287,6 +296,8 @@ impl App {
             ThemeKind::Classic => (20.0, 20.0, lh - 40.0 - 8.0),
             ThemeKind::Calm => (50.0, 196.0, lh - 104.0),
             ThemeKind::Dusk => (100.0, 56.0, lh - 16.0),
+            ThemeKind::Mist => (50.0, 196.0, lh - 104.0),
+            ThemeKind::Aurora => (24.0, 56.0, lh - 104.0),
         };
         let rows = (((ymax - y0) / cell_h).floor() as usize).max(1);
         // right edge icons may use (Dusk keeps clear of its calendar)
@@ -294,6 +305,8 @@ impl App {
             ThemeKind::Classic => lw - 20.0,
             ThemeKind::Calm => lw - 50.0,
             ThemeKind::Dusk => lw - 40.0 - 280.0 - 24.0,
+            ThemeKind::Mist => lw - 50.0,
+            ThemeKind::Aurora => lw - 24.0,
         };
         let cols = (((xmax - x0 + 6.0) / (cell_w + 6.0)).floor() as usize).max(1);
         // spread what's left over between the columns and rows, so the last
@@ -323,8 +336,8 @@ impl App {
             let (tx, ty) = g.origin(g.slot_at(d.at.0, d.at.1));
             let outline = match t {
                 ThemeKind::Classic => hexa(0xffffff, 0.7),
-                ThemeKind::Calm => hexa(CALM_INK, 0.35),
-                ThemeKind::Dusk => hexa(0xffffff, 0.45),
+                ThemeKind::Calm | ThemeKind::Mist => hexa(pal(t).ink, 0.35),
+                ThemeKind::Dusk | ThemeKind::Aurora => hexa(0xffffff, 0.45),
             };
             dc.cv.stroke_rr(R::new(tx, ty, cell_w, ip + 6.0 + 32.0 + 4.0), 6.0, outline, 1.5);
             let it = &self.desk_items[d.idx];
@@ -372,8 +385,8 @@ impl App {
         if hl > 0.0 {
             match t {
                 ThemeKind::Classic => dc.cv.fill_rr(cell, 3.0, hexa(0x316ac5, 0.55 * hl)),
-                ThemeKind::Calm => dc.cv.fill_rr(cell, 10.0, hexa(CALM_INK, 0.10 * hl)),
-                ThemeKind::Dusk => dc.cv.fill_rr(cell, 10.0, hexa(0xffffff, 0.12 * hl)),
+                ThemeKind::Calm | ThemeKind::Mist => dc.cv.fill_rr(cell, 10.0, hexa(pal(t).ink, 0.10 * hl)),
+                ThemeKind::Dusk | ThemeKind::Aurora => dc.cv.fill_rr(cell, 10.0, hexa(0xffffff, 0.12 * hl)),
             }
         }
         if let Some(ic) = self.icon_for(&it.icon_src, dc, ip) {
@@ -385,8 +398,8 @@ impl App {
                 dc.cv.text_wrap(&it.name, R::new(lr.x + 1.0, lr.y + 1.0, lr.w, lr.h), &font, hexa(0x000000, 0.9), Align::Center);
                 dc.cv.text_wrap(&it.name, lr, &font, hex(0xffffff), Align::Center);
             }
-            ThemeKind::Calm => dc.cv.text_wrap(&it.name, lr, &Font::new(fam, 12.0, 500), hex(CALM_INK), Align::Center),
-            ThemeKind::Dusk => {
+            ThemeKind::Calm | ThemeKind::Mist => dc.cv.text_wrap(&it.name, lr, &Font::new(fam, 12.0, 500), hex(pal(t).ink), Align::Center),
+            ThemeKind::Dusk | ThemeKind::Aurora => {
                 dc.cv.text_wrap(&it.name, R::new(lr.x, lr.y + 1.0, lr.w, lr.h), &font, hexa(0x000000, 0.6), Align::Center);
                 dc.cv.text_wrap(&it.name, lr, &font, hex(DUSK_TEXT), Align::Center);
             }
@@ -546,13 +559,17 @@ impl App {
         // (bg, ink, dim ink, header ink, hover, today ink, border)
         let (bg, ink, dim, band_ink, hov, today_ink, border) = match t {
             ThemeKind::Classic => (hex(0xffffff), hex(0x000000), hex(0xa0a0a0), hex(0xffffff), hex(0xc1d2ee), hex(0xffffff), hex(0x0a3f9c)),
-            ThemeKind::Calm => (hex(CALM_PANEL), hex(CALM_INK), hexa(CALM_INK, 0.35), hex(CALM_INK), hexa(CALM_INK, 0.07), hex(CALM_PANEL), hexa(CALM_INK, 0.12)),
             ThemeKind::Dusk => (hex(0x1a2033), hex(DUSK_TEXT), hexa(DUSK_TEXT, 0.35), hex(DUSK_TEXT), hexa(0xffffff, 0.08), hex(DUSK_GROUND), hexa(0xffffff, 0.14)),
+            _ => {
+                let p = pal(t);
+                let line = if p.dark { 0xffffff } else { p.ink };
+                (hex(p.window), hex(p.ink), hexa(p.ink, 0.35), hex(p.ink), hexa(line, 0.08), hex(p.window), hexa(line, 0.12))
+            }
         };
         let (pad, head_h, time_px, cell_h) = match t {
             ThemeKind::Classic => (12.0, 86.0, 30.0, 34.0),
-            ThemeKind::Calm => (20.0, 104.0, 40.0, 38.0),
-            ThemeKind::Dusk => (18.0, 100.0, 38.0, 37.0),
+            ThemeKind::Calm | ThemeKind::Mist => (20.0, 104.0, 40.0, 38.0),
+            ThemeKind::Dusk | ThemeKind::Aurora => (18.0, 100.0, 38.0, 37.0),
         };
         let full = R::new(0.0, 0.0, lw, lh);
         dc.cv.fill(full, bg);
@@ -653,8 +670,11 @@ impl App {
         let r = R::new(0.0, 0.0, lw, lh);
         let (bg, border, ink, radius) = match t {
             ThemeKind::Classic => (hex(0xffffe1), hex(0x767676), hex(0x000000), 0.0),
-            ThemeKind::Calm => (hex(CALM_PANEL), hexa(CALM_INK, 0.18), hex(CALM_INK), 0.0),
             ThemeKind::Dusk => (hex(0x1e2438), hexa(0xffffff, 0.16), hex(DUSK_TEXT), 0.0),
+            _ => {
+                let p = pal(t);
+                (hex(p.window), hexa(if p.dark { 0xffffff } else { p.ink }, 0.18), hex(p.ink), 0.0)
+            }
         };
         dc.cv.fill_rr(r, radius, bg);
         dc.cv.stroke_rr(R::new(0.5, 0.5, lw - 1.0, lh - 1.0), radius, border, 1.0);
@@ -685,6 +705,7 @@ impl App {
             Role::CalmDock => self.draw_calm_dock(dc),
             Role::DuskTop => self.draw_dusk_top(dc),
             Role::DuskDock => self.draw_dusk_dock(dc),
+            Role::AuroraTop => self.draw_aurora_top(dc),
         }
     }
 
@@ -809,12 +830,21 @@ impl App {
         self.pins.iter().take(4).copied().collect()
     }
 
+    /// The bottom dock of Calm, Mist and Aurora (their palettes differ).
     fn draw_calm_dock(&self, dc: &mut Dc) {
+        let t = self.settings.theme;
+        let p = pal(t);
         let tasks = self.tasks_on(dc.mon);
         let (lw, lh) = dc.logical();
-        let fam = CALM_FONT;
+        let fam = font_family(t);
         let accent = self.accent();
-        let ink = hex(CALM_INK);
+        let ink = hex(p.ink);
+        // hover wash and dividers: ink on light panels, white on dark ones
+        let wash = if p.dark { 0xffffff } else { p.ink };
+        let hov = hexa(wash, if p.dark { 0.08 } else { 0.06 });
+        let irad = if t == ThemeKind::Mist { 16.0 } else { 12.0 };
+        // Aurora's tray and clock live in its top bar
+        let tray_here = t != ThemeKind::Aurora;
         let pins = self.dock_pins();
         let n_run = tasks.len();
         let item = 46.0;
@@ -824,64 +854,92 @@ impl App {
         if n_run > 0 && !pins.is_empty() {
             w += 9.0 + gap;
         }
-        let max_w = (lw - 2.0 * 220.0).max(200.0);
+        let max_w = (lw - 2.0 * if tray_here { 220.0 } else { 40.0 }).max(200.0);
         let (shown, more) = fit(n_run, max_w - (w - gap + 10.0) - gap, item + gap, item + gap);
         self.task_shown.borrow_mut().insert(dc.mon, shown);
         w += (shown + more.is_some() as usize) as f32 * (item + gap);
         w = w - gap + 10.0;
         let w = w.min(max_w);
         let dock = R::new((lw - w) / 2.0, lh - 20.0 - 64.0, w, 64.0);
+        let rad = p.radius;
+        let shade = if p.dark { 0x000000 } else if t == ThemeKind::Mist { 0x283270 } else { p.ink };
         for (d, a) in [(10.0, 0.035), (5.0, 0.05), (2.0, 0.06)] {
-            dc.cv.fill_rr(R::new(dock.x - d * 0.3, dock.y + d * 0.6, dock.w + d * 0.6, dock.h + d * 0.4), 20.0 + d * 0.3, hexa(CALM_INK, a));
+            let a = if p.dark { a * 3.0 } else { a };
+            dc.cv.fill_rr(R::new(dock.x - d * 0.3, dock.y + d * 0.6, dock.w + d * 0.6, dock.h + d * 0.4), rad + d * 0.3, hexa(shade, a));
         }
-        dc.cv.fill_rr(dock, 20.0, hexa(CALM_PANEL, 0.82));
-        dc.cv.stroke_rr(dock, 20.0, hexa(CALM_INK, 0.08), 1.0);
+        dc.cv.fill_rr(dock, rad, hexa(p.panel, p.panel_a));
+        let edge = if p.dark { hexa(0xffffff, 0.10) } else if t == ThemeKind::Mist { hexa(0xffffff, 0.9) } else { hexa(p.ink, 0.08) };
+        dc.cv.stroke_rr(dock, rad, edge, 1.0);
         dc.cv.clip(dock);
         let iy = dock.y + 9.0;
         let mut x = dock.x + 10.0;
         // launcher
         let lr = R::new(x, iy, item, item);
-        let lc = if dc.hov(&Hit::Start) || self.launcher_visible { C { a: 1.0, ..accent }.with_a(0.85).over(hex(CALM_INK)) } else { accent };
-        dc.cv.fill_rr(lr, 12.0, lc);
-        let (ox, oy) = (lr.x + 13.0, lr.y + 13.0);
-        let k = 20.0 / 24.0;
-        for (a, b) in [(4.0, 4.0), (14.0, 4.0), (4.0, 14.0), (14.0, 14.0)] {
-            dc.cv.stroke_rr(R::new(ox + a * k - 1.0, oy + b * k - 1.0, 6.0 * k + 2.0, 6.0 * k + 2.0), 1.5, hex(CALM_PANEL), 1.6);
+        let on = dc.hov(&Hit::Start) || self.launcher_visible;
+        let lc = if on { accent.with_a(0.85).over(if p.dark { hex(0xffffff) } else { ink }) } else { accent };
+        match t {
+            ThemeKind::Aurora => {
+                // search first: a magnifier on the accent
+                dc.cv.fill_rr(lr, 15.0, lc);
+                glyph_search(dc.cv, lr.x + 15.0, lr.y + 15.0, hex(0x070b1c));
+            }
+            ThemeKind::Mist => {
+                dc.cv.fill_rr(lr, item / 2.0, lc);
+                let (cx, cy) = (lr.x + item / 2.0, lr.y + item / 2.0);
+                let white = hex(0xffffff);
+                dc.cv.stroke_circle(cx, cy, 3.6, white, 2.0);
+                for (dx, dy) in [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
+                    dc.cv.line(cx + dx * 7.5, cy + dy * 7.5, cx + dx * 10.5, cy + dy * 10.5, white, 2.0);
+                }
+            }
+            _ => {
+                dc.cv.fill_rr(lr, 12.0, lc);
+                let (ox, oy) = (lr.x + 13.0, lr.y + 13.0);
+                let k = 20.0 / 24.0;
+                for (a, b) in [(4.0, 4.0), (14.0, 4.0), (4.0, 14.0), (14.0, 14.0)] {
+                    dc.cv.stroke_rr(R::new(ox + a * k - 1.0, oy + b * k - 1.0, 6.0 * k + 2.0, 6.0 * k + 2.0), 1.5, hex(p.panel), 1.6);
+                }
+            }
         }
         dc.hit(lr, Hit::Start);
         x += item + gap;
-        dc.cv.fill(R::new(x + 4.0, dock.y + 18.0, 1.0, 28.0), hexa(CALM_INK, 0.12));
+        dc.cv.fill(R::new(x + 4.0, dock.y + 18.0, 1.0, 28.0), hexa(wash, 0.12));
         x += 9.0 + gap;
-        for &p in &pins {
+        for &pn in &pins {
             let r = R::new(x, iy, item, item);
-            if dc.hov(&Hit::Pin(p)) {
-                dc.cv.fill_rr(r, 12.0, hexa(CALM_INK, 0.06));
+            if dc.hov(&Hit::Pin(pn)) {
+                dc.cv.fill_rr(r, irad, hov);
             }
-            self.draw_prog_icon(dc, p, R::new(r.x + 10.0, r.y + 8.0, 26.0, 26.0));
-            dc.hit(r, Hit::Pin(p));
+            self.draw_prog_icon(dc, pn, R::new(r.x + 10.0, r.y + 8.0, 26.0, 26.0));
+            dc.hit(r, Hit::Pin(pn));
             x += item + gap;
         }
         if n_run > 0 && !pins.is_empty() {
-            dc.cv.fill(R::new(x + 4.0, dock.y + 18.0, 1.0, 28.0), hexa(CALM_INK, 0.12));
+            dc.cv.fill(R::new(x + 4.0, dock.y + 18.0, 1.0, 28.0), hexa(wash, 0.12));
             x += 9.0 + gap;
         }
         for tk in tasks.iter().take(shown) {
             let r = R::new(x, iy, item, item);
             let active = self.is_fg(tk.hwnd);
             if active {
-                dc.cv.fill_rr(r, 12.0, hex(0xe7e1d6));
+                let c = if t == ThemeKind::Mist { hexa(0xffffff, 0.92) } else { hex(p.sel) };
+                dc.cv.fill_rr(r, irad, c);
             } else if dc.hov(&Hit::Task(tk.hwnd)) {
-                dc.cv.fill_rr(r, 12.0, hexa(CALM_INK, 0.06));
+                dc.cv.fill_rr(r, irad, hov);
             }
             self.draw_task_icon(dc, tk.hwnd, R::new(r.x + 10.0, r.y + 7.0, 26.0, 26.0));
-            dc.cv.fill_circle(r.x + item / 2.0, r.y + item - 5.0, 2.0, accent);
+            if active && t == ThemeKind::Mist {
+                dc.cv.fill_rr(R::new(r.x + item / 2.0 - 7.0, r.y + item - 6.0, 14.0, 3.0), 1.5, accent);
+            } else {
+                dc.cv.fill_circle(r.x + item / 2.0, r.y + item - 5.0, 2.0, accent);
+            }
             dc.hit(r, Hit::Task(tk.hwnd));
             x += item + gap;
         }
         if more.is_some() {
             let r = R::new(x, iy, item, item);
             if dc.hov(&Hit::TaskMore(dc.mon)) {
-                dc.cv.fill_rr(r, 12.0, hexa(CALM_INK, 0.06));
+                dc.cv.fill_rr(r, irad, hov);
             }
             for d in [-8.0, 0.0, 8.0] {
                 dc.cv.fill_circle(r.x + item / 2.0 + d, r.y + item / 2.0 - 2.0, 2.4, ink);
@@ -889,34 +947,87 @@ impl App {
             dc.hit(r, Hit::TaskMore(dc.mon));
         }
         dc.cv.unclip();
+        if !tray_here {
+            return;
+        }
 
-        // tray pill
+        // tray pill (Mist: time over date)
         let st = now();
         let clock = clock24(&st);
-        let cf = Font::new(fam, 13.0, 500);
-        let tw = dc.cv.measure(&clock, &cf);
+        let cf = Font::new(fam, 13.0, if t == ThemeKind::Mist { 600 } else { 500 });
+        let date = short_date(&st);
+        let df = Font::new(fam, 11.5, 400);
+        let mut tw = dc.cv.measure(&clock, &cf);
+        if t == ThemeKind::Mist {
+            tw = tw.max(dc.cv.measure(&date, &df));
+        }
         let (items, over) = self.tray_items(dc, 10);
         let iw = self.tray_width(&items, over, 32.0);
         let pw = 18.0 + iw + 24.0 + 12.0 + tw + 18.0;
         let pill = R::new(lw - 20.0 - pw, lh - 20.0 - 64.0, pw, 64.0);
-        dc.cv.fill_rr(pill, 20.0, hexa(CALM_PANEL, 0.82));
-        dc.cv.stroke_rr(pill, 20.0, hexa(CALM_INK, 0.08), 1.0);
-        self.draw_tray(dc, &items, over, pill.x + 12.0, pill.y + 32.0, 20.0, 32.0, hexa(CALM_INK, 0.07), 10.0, ink);
+        dc.cv.fill_rr(pill, rad, hexa(p.panel, p.panel_a));
+        dc.cv.stroke_rr(pill, rad, edge, 1.0);
+        self.draw_tray(dc, &items, over, pill.x + 12.0, pill.y + 32.0, 20.0, 32.0, hov, 10.0, ink);
         let gr = R::new(pill.x + 12.0 + iw, pill.y + 14.0, 36.0, 36.0);
         if dc.hov(&Hit::SettingsBtn) {
-            dc.cv.fill_rr(gr, 10.0, hexa(CALM_INK, 0.07));
+            dc.cv.fill_rr(gr, 10.0, hov);
         }
         glyph_gear(dc.cv, gr.x + 18.0, gr.y + 18.0, 8.0, ink);
         if self.update_available() {
             dc.cv.fill_circle(gr.right() - 3.0, gr.y + 4.0, 3.5, hex(0xff8c1a)); // update waiting
         }
         dc.hit(gr, Hit::SettingsBtn);
-        let cr = R::new(pill.x + 50.0 + iw, pill.y + 14.0, tw + 14.0, 36.0);
+        let cr = R::new(pill.x + 50.0 + iw, pill.y + 10.0, tw + 14.0, 44.0);
         if dc.hov(&Hit::Clock) || self.cal_visible {
-            dc.cv.fill_rr(cr, 10.0, hexa(CALM_INK, 0.07));
+            dc.cv.fill_rr(cr, 10.0, hov);
         }
-        dc.cv.text(&clock, R::new(pill.x + 54.0 + iw, pill.y, tw + 4.0, 64.0), &cf, ink, Align::Left);
+        if t == ThemeKind::Mist {
+            dc.cv.text(&clock, R::new(pill.x + 54.0 + iw, pill.y + 12.0, tw + 4.0, 20.0), &cf, ink, Align::Right);
+            dc.cv.text(&date, R::new(pill.x + 54.0 + iw, pill.y + 32.0, tw + 4.0, 18.0), &df, hex(p.ink2), Align::Right);
+        } else {
+            dc.cv.text(&clock, R::new(pill.x + 54.0 + iw, pill.y, tw + 4.0, 64.0), &cf, ink, Align::Left);
+        }
         dc.hit(cr, Hit::Clock);
+    }
+
+    /// Aurora's top bar: the active window's title, then tray, settings and the clock.
+    fn draw_aurora_top(&self, dc: &mut Dc) {
+        let (lw, lh) = dc.logical();
+        let p = pal(ThemeKind::Aurora);
+        let fam = AURORA_FONT;
+        let ink = hex(p.ink);
+        dc.cv.fill(R::new(0.0, 0.0, lw, lh), hexa(0x0a0e22, 0.55));
+        dc.cv.fill(R::new(0.0, lh - 1.0, lw, 1.0), hexa(0xffffff, 0.06));
+        let active = self
+            .tasks_on(dc.mon)
+            .into_iter()
+            .find(|t| self.is_fg(t.hwnd))
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "Desktop".into());
+        let st = now();
+        let clock = format!("{}   {}", short_date(&st), clock24(&st));
+        let cfont = Font::new(fam, 13.0, 500);
+        let cw = dc.cv.measure(&clock, &cfont) + 20.0;
+        let cr = R::new(lw - 8.0 - cw, (lh - 28.0) / 2.0, cw, 28.0);
+        if dc.hov(&Hit::Clock) || self.cal_visible {
+            dc.cv.fill_rr(cr, 8.0, hexa(0xffffff, 0.12));
+        }
+        dc.cv.text(&clock, cr, &cfont, ink, Align::Center);
+        dc.hit(cr, Hit::Clock);
+        let gr = R::new(cr.x - 6.0 - 28.0, (lh - 28.0) / 2.0, 28.0, 28.0);
+        if dc.hov(&Hit::SettingsBtn) {
+            dc.cv.fill_rr(gr, 8.0, hexa(0xffffff, 0.12));
+        }
+        glyph_gear(dc.cv, gr.x + 14.0, gr.y + 14.0, 7.0, ink);
+        if self.update_available() {
+            dc.cv.fill_circle(gr.right() - 3.0, gr.y + 4.0, 3.5, hex(0xff8c1a)); // update waiting
+        }
+        dc.hit(gr, Hit::SettingsBtn);
+        let (items, over) = self.tray_items(dc, 14);
+        let iw = self.tray_width(&items, over, 30.0);
+        self.draw_tray(dc, &items, over, gr.x - 8.0 - iw, lh / 2.0, 18.0, 30.0, hexa(0xffffff, 0.12), 8.0, ink);
+        let title_w = (gr.x - 8.0 - iw - 32.0).max(80.0);
+        dc.cv.text(&active, R::new(16.0, 0.0, title_w, lh), &Font::new(fam, 13.0, 600), ink, Align::Left);
     }
 
     fn draw_dusk_top(&self, dc: &mut Dc) {
@@ -1038,8 +1149,7 @@ impl App {
         dc.ui();
         match self.settings.theme {
             ThemeKind::Classic => self.draw_start_classic(dc),
-            ThemeKind::Calm => self.draw_launcher_modern(dc, false),
-            ThemeKind::Dusk => self.draw_launcher_modern(dc, true),
+            t => self.draw_launcher_modern(dc, t),
         }
     }
 
@@ -1236,29 +1346,51 @@ impl App {
         }
     }
 
-    fn draw_launcher_modern(&self, dc: &mut Dc, dusk: bool) {
-        let t = if dusk { ThemeKind::Dusk } else { ThemeKind::Calm };
+    /// The launcher of Calm, Dusk, Mist and Aurora.
+    fn draw_launcher_modern(&self, dc: &mut Dc, t: ThemeKind) {
+        let dusk = t == ThemeKind::Dusk;
+        let p = pal(t);
         let (lw, lh) = launcher_size(t);
         let fam = font_family(t);
         let accent = self.accent();
+        let wash = if p.dark { 0xffffff } else { p.ink };
         let (bg, fg, fg2, field, sel_bg, hov_bg) = if dusk {
             (hex(0x1d2337), hex(DUSK_TEXT), hex(DUSK_TEXT2), hexa(0xffffff, 0.06), hexa(0xffffff, 0.09), hexa(0xffffff, 0.06))
         } else {
-            (hex(0xf8f6f1), hex(CALM_INK), hex(CALM_INK2), hex(CALM_GROUND), hex(0xe7e1d6), hexa(CALM_INK, 0.05))
+            (hex(p.window), hex(p.ink), hex(p.ink2), hex(p.field), hex(p.sel), hexa(wash, if p.dark { 0.07 } else { 0.05 }))
         };
         dc.cv.clear(bg);
-        dc.cv.stroke_rr(R::new(0.0, 0.0, lw, lh), 8.0, if dusk { hexa(0xffffff, 0.08) } else { hexa(CALM_INK, 0.08) }, 1.0);
-        let pad = 20.0;
+        dc.cv.stroke_rr(R::new(0.0, 0.0, lw, lh), 8.0, hexa(if dusk { 0xffffff } else { wash }, 0.08), 1.0);
+        let pad = if t == ThemeKind::Mist { 22.0 } else { 20.0 };
         let inner = lw - 2.0 * pad;
-        // search
-        let sb = R::new(pad, pad, inner, 44.0);
-        dc.cv.fill_rr(sb, if dusk { 14.0 } else { 12.0 }, field);
-        glyph_search(dc.cv, sb.x + 13.0, sb.y + 14.0, fg2);
+        // search (Aurora's is the big one: search first)
+        let aurora = t == ThemeKind::Aurora;
+        let sh = if aurora { 56.0 } else { 44.0 };
+        let sb = R::new(pad, pad, inner, sh);
+        let srad = match t {
+            ThemeKind::Mist => sh / 2.0,
+            ThemeKind::Dusk | ThemeKind::Aurora => 14.0,
+            _ => 12.0,
+        };
+        dc.cv.fill_rr(sb, srad, field);
+        glyph_search(dc.cv, sb.x + 14.0, sb.y + sh / 2.0 - 8.0, fg2);
+        let sf = Font::new(fam, if aurora { 17.0 } else { 13.0 }, if aurora { 300 } else { 400 });
         let f13 = Font::new(fam, 13.0, 400);
+        let hint = match t {
+            ThemeKind::Dusk => "Type to search",
+            ThemeKind::Aurora => "Search or run…",
+            ThemeKind::Mist => "Search apps, files and settings",
+            _ => "Search apps and files",
+        };
         if self.query.is_empty() {
-            dc.cv.text(if dusk { "Type to search" } else { "Search apps and files" }, R::new(sb.x + 38.0, sb.y, sb.w - 50.0, sb.h), &f13, fg2, Align::Left);
+            dc.cv.text(hint, R::new(sb.x + 40.0, sb.y, sb.w - 52.0, sb.h), &sf, fg2, Align::Left);
         } else {
-            dc.cv.text(&format!("{}|", self.query), R::new(sb.x + 38.0, sb.y, sb.w - 50.0, sb.h), &f13, fg, Align::Left);
+            dc.cv.text(&format!("{}|", self.query), R::new(sb.x + 40.0, sb.y, sb.w - 52.0, sb.h), &sf, fg, Align::Left);
+        }
+        if aurora {
+            let er = R::new(sb.right() - 52.0, sb.y + (sh - 24.0) / 2.0, 40.0, 24.0);
+            dc.cv.stroke_rr(er, 6.0, hexa(0xffffff, 0.16), 1.0);
+            dc.cv.text("Esc", er, &Font::new(fam, 11.0, 400), fg2, Align::Center);
         }
         dc.hit(sb, Hit::Search);
         let label = Font::new(fam, 12.0, 600);
@@ -1297,7 +1429,7 @@ impl App {
             let gap = if dusk { 6.0 } else { 8.0 };
             let cw = (inner - gap * (cols - 1.0)) / cols;
             let ch = if dusk { 92.0 } else { 88.0 };
-            let soft = [0xdfe6dc, 0xe4e0ef, 0xefe4d8, 0xdde5ec];
+            let soft = p.tiles;
             for (i, &p) in self.pins.iter().take(8).enumerate() {
                 let (c, r) = (i % 4, i / 4);
                 let cell = R::new(pad + c as f32 * (cw + gap), y + r as f32 * (ch + gap), cw, ch);
@@ -1311,7 +1443,8 @@ impl App {
                     dc.cv.stroke_circle(cx, cell.y + 10.0 + 25.0, 25.0, ring, 1.5);
                     self.draw_prog_icon(dc, p, R::new(cx - 13.0, cell.y + 22.0, 26.0, 26.0));
                 } else {
-                    dc.cv.fill_rr(R::new(cx - 24.0, cell.y + 10.0, 48.0, 48.0), 14.0, hex(soft[i % 4]));
+                    let tr = if t == ThemeKind::Mist { 16.0 } else { 14.0 };
+                    dc.cv.fill_rr(R::new(cx - 24.0, cell.y + 10.0, 48.0, 48.0), tr, hex(soft[i % 4]));
                     self.draw_prog_icon(dc, p, R::new(cx - 14.0, cell.y + 20.0, 28.0, 28.0));
                 }
                 let name = self.programs.get(p).map(|p| p.name.as_str()).unwrap_or("");
@@ -1350,7 +1483,7 @@ impl App {
 
         // footer
         if !dusk {
-            dc.cv.fill(R::new(pad, foot_y - 14.0, inner, 1.0), hexa(CALM_INK, 0.08));
+            dc.cv.fill(R::new(pad, foot_y - 14.0, inner, 1.0), hexa(wash, 0.08));
         }
         let fy = foot_y + (foot_h - 32.0) / 2.0;
         let avr = R::new(pad, fy, 32.0, 32.0);
@@ -1359,7 +1492,7 @@ impl App {
         } else {
             dc.cv.fill_circle(pad + 16.0, fy + 16.0, 16.0, accent);
             let initial: String = self.user.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-            dc.cv.text(&initial, avr, &Font::new(fam, 14.0, 600), if dusk { hex(DUSK_GROUND) } else { hex(CALM_PANEL) }, Align::Center);
+            dc.cv.text(&initial, avr, &Font::new(fam, 14.0, 600), if dusk { hex(DUSK_GROUND) } else { hex(0xffffff) }, Align::Center);
         }
         if dc.hov(&Hit::Avatar) {
             dc.cv.stroke_circle(pad + 16.0, fy + 16.0, 17.0, accent, 2.0);
@@ -1370,8 +1503,8 @@ impl App {
         let pr = R::new(lw - pad - bs, foot_y, bs, bs);
         let gr = R::new(pr.x - 8.0 - bs, foot_y, bs, bs);
         for (r, h) in [(gr, Hit::SettingsBtn), (pr, Hit::Power)] {
-            let base = if dusk { hexa(0xffffff, 0.06) } else { C { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } };
-            let c = if dc.hov(&h) { if dusk { hexa(0xffffff, 0.14) } else { hexa(CALM_INK, 0.08) } } else { base };
+            let base = if dusk || p.dark { hexa(0xffffff, 0.06) } else { C { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } };
+            let c = if dc.hov(&h) { if dusk || p.dark { hexa(0xffffff, 0.14) } else { hexa(wash, 0.08) } } else { base };
             dc.cv.fill_rr(r, if dusk { 12.0 } else { 10.0 }, c);
             if h == Hit::SettingsBtn {
                 glyph_gear(dc.cv, r.x + bs / 2.0, r.y + bs / 2.0, 8.0, fg);
@@ -1393,8 +1526,18 @@ impl App {
         let accent = self.accent();
         let (bg, fg, fg2, chip, chip_border, sel, sel_fg) = match t {
             ThemeKind::Classic => (hex(0xece9d8), hex(0x000000), hex(0x444444), hex(0xffffff), hex(0x7f9db9), hex(0x316ac5), hex(0xffffff)),
-            ThemeKind::Calm => (hex(0xf8f6f1), hex(CALM_INK), hex(CALM_INK2), hex(CALM_GROUND), hexa(CALM_INK, 0.10), accent, hex(CALM_PANEL)),
             ThemeKind::Dusk => (hex(0x1d2337), hex(DUSK_TEXT), hex(DUSK_TEXT2), hexa(0xffffff, 0.06), hexa(0xffffff, 0.10), accent, hex(DUSK_GROUND)),
+            _ => {
+                let p = pal(t);
+                let sel_fg = if t == ThemeKind::Aurora { hex(0x070b1c) } else { hex(p.window) };
+                (hex(p.window), hex(p.ink), hex(p.ink2), hex(p.field), hexa(if p.dark { 0xffffff } else { p.ink }, 0.10), accent, sel_fg)
+            }
+        };
+        // a chip under the mouse
+        let chip_hov = match t {
+            ThemeKind::Dusk => hex(0x2a3150),
+            ThemeKind::Classic => hex(0xdcd6ca),
+            _ => hex(pal(t).chip_hov),
         };
         let rad = if t == ThemeKind::Classic { 3.0 } else { 10.0 };
         dc.cv.clear(bg);
@@ -1403,16 +1546,22 @@ impl App {
         let cf = Font::new(fam, 13.0, 400);
         let mut y = 56.0;
 
-        let row = |dc: &mut Dc, y: f32, title: &str, chips: &[(String, Hit, bool)]| {
+        // a titled row of chips; wraps onto more lines when needed (returns the extra height)
+        let row = |dc: &mut Dc, y: f32, title: &str, chips: &[(String, Hit, bool)]| -> f32 {
             dc.cv.text(title, R::new(24.0, y, 300.0, 18.0), &lf, fg2, Align::Left);
             let mut x = 24.0;
+            let mut cy = y + 24.0;
             for (label, h, on) in chips {
                 let w = dc.cv.measure(label, &cf) + 28.0;
-                let r = R::new(x, y + 24.0, w, 32.0);
+                if x > 24.0 && x + w > lw - 24.0 {
+                    x = 24.0;
+                    cy += 40.0;
+                }
+                let r = R::new(x, cy, w, 32.0);
                 if *on {
                     dc.cv.fill_rr(r, rad, sel);
                 } else {
-                    let c = if dc.hov(h) { chip.over(if t == ThemeKind::Dusk { hex(0x2a3150) } else { hex(0xdcd6ca) }) } else { chip };
+                    let c = if dc.hov(h) { chip.over(chip_hov) } else { chip };
                     dc.cv.fill_rr(r, rad, c);
                     dc.cv.stroke_rr(r, rad, chip_border, 1.0);
                 }
@@ -1420,34 +1569,37 @@ impl App {
                 dc.hit(r, h.clone());
                 x += w + 8.0;
             }
+            cy - (y + 24.0)
         };
 
-        let themes = [ThemeKind::Classic, ThemeKind::Calm, ThemeKind::Dusk];
+        let themes = [ThemeKind::Classic, ThemeKind::Calm, ThemeKind::Dusk, ThemeKind::Mist, ThemeKind::Aurora];
         let chips: Vec<_> = themes.iter().map(|k| (format!("{k:?}"), Hit::SetTheme(*k), *k == t)).collect();
-        row(dc, y, "THEME", &chips);
-        y += 72.0;
+        y += row(dc, y, "THEME", &chips) + 72.0;
         let sc = self.settings.scale;
         let auto_label = if t == ThemeKind::Classic { "Auto (100%)".to_string() } else { format!("Auto ({}%)", (self.dpi * 100 / 96)) };
         let mut chips = vec![(auto_label, Hit::SetScale(0), sc < 100)];
         for v in [100, 125, 150, 175, 200] {
             chips.push((format!("{v}%"), Hit::SetScale(v), sc == v));
         }
-        row(dc, y, "SCALE", &chips);
-        y += 72.0;
+        y += row(dc, y, "SCALE", &chips) + 72.0;
         let chips: Vec<_> = [IconSize::Small, IconSize::Medium, IconSize::Large]
             .iter()
             .map(|k| (format!("{k:?}"), Hit::SetIcon(*k), *k == self.settings.icon_size))
             .collect();
-        row(dc, y, "DESKTOP ICONS", &chips);
-        y += 72.0;
+        y += row(dc, y, "DESKTOP ICONS", &chips) + 72.0;
 
         dc.cv.text("ACCENT", R::new(24.0, y, 300.0, 18.0), &lf, fg2, Align::Left);
         match t {
             ThemeKind::Classic => {
-                dc.cv.text("Accent colours apply to the Calm and Dusk themes.", R::new(24.0, y + 24.0, lw - 48.0, 32.0), &cf, fg2, Align::Left);
+                dc.cv.text("Accent colours apply to the other themes.", R::new(24.0, y + 24.0, lw - 48.0, 32.0), &cf, fg2, Align::Left);
             }
             _ => {
-                let (list, cur) = if t == ThemeKind::Calm { (CALM_ACCENTS, self.settings.accent_calm) } else { (DUSK_ACCENTS, self.settings.accent_dusk) };
+                let (list, cur) = match t {
+                    ThemeKind::Calm => (CALM_ACCENTS, self.settings.accent_calm),
+                    ThemeKind::Mist => (MIST_ACCENTS, self.settings.accent_mist),
+                    ThemeKind::Aurora => (AURORA_ACCENTS, self.settings.accent_aurora),
+                    _ => (DUSK_ACCENTS, self.settings.accent_dusk),
+                };
                 for (i, c) in list.iter().enumerate() {
                     let cx = 24.0 + 16.0 + i as f32 * 44.0;
                     let cy = y + 24.0 + 16.0;
@@ -1462,11 +1614,9 @@ impl App {
         y += 72.0;
         let cur = crate::app::wall_current(&self.settings);
         let chips: Vec<_> = crate::app::WALL_CHOICES.iter().map(|(id, _, chip)| (chip.to_string(), Hit::SetWall(*id), *id == cur)).collect();
-        row(dc, y, "DESKTOP BACKGROUND", &chips);
-        y += 72.0;
+        y += row(dc, y, "DESKTOP BACKGROUND", &chips) + 72.0;
         let on = self.settings.start_with_windows;
-        row(dc, y, "START WITH WINDOWS", &[("Off".into(), Hit::Autostart(false), !on), ("On".into(), Hit::Autostart(true), on)]);
-        y += 72.0;
+        y += row(dc, y, "START WITH WINDOWS", &[("Off".into(), Hit::Autostart(false), !on), ("On".into(), Hit::Autostart(true), on)]) + 72.0;
 
         // updates: status text, then one button
         use crate::app::UpdState;
@@ -1490,7 +1640,7 @@ impl App {
             if primary {
                 dc.cv.fill_rr(r, rad, sel);
             } else {
-                let c = if dc.hov(&h) { chip.over(if t == ThemeKind::Dusk { hex(0x2a3150) } else { hex(0xdcd6ca) }) } else { chip };
+                let c = if dc.hov(&h) { chip.over(chip_hov) } else { chip };
                 dc.cv.fill_rr(r, rad, c);
                 dc.cv.stroke_rr(r, rad, chip_border, 1.0);
             }
@@ -1512,7 +1662,7 @@ impl App {
         // switch to normal Windows and back (also Ctrl+Win+T)
         let label = if self.shell_on { "Back to Windows" } else { "Use Retro Shell" };
         let br = R::new(24.0, y, dc.cv.measure(label, &cf) + 28.0, 32.0);
-        let c = if dc.hov(&Hit::BackToWindows) { chip.over(if t == ThemeKind::Dusk { hex(0x2a3150) } else { hex(0xdcd6ca) }) } else { chip };
+        let c = if dc.hov(&Hit::BackToWindows) { chip.over(chip_hov) } else { chip };
         dc.cv.fill_rr(br, rad, c);
         dc.cv.stroke_rr(br, rad, chip_border, 1.0);
         dc.cv.text(label, br, &cf, fg, Align::Center);

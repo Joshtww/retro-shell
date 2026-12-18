@@ -17,6 +17,8 @@ pub enum ThemeKind {
     Classic,
     Calm,
     Dusk,
+    Mist,
+    Aurora,
 }
 
 /// What the desktop shows.
@@ -47,6 +49,8 @@ pub struct Settings {
     /// Index into the theme's accent list.
     pub accent_calm: usize,
     pub accent_dusk: usize,
+    pub accent_mist: usize,
+    pub accent_aurora: usize,
     pub start_with_windows: bool,
     /// Recently launched apps (most recent first).
     pub recent: Vec<RecentItem>,
@@ -83,6 +87,8 @@ impl Default for Settings {
             icon_size: IconSize::Medium,
             accent_calm: 0,
             accent_dusk: 0,
+            accent_mist: 0,
+            accent_aurora: 0,
             start_with_windows: false,
             recent: Vec::new(),
             desk_pos: Default::default(),
