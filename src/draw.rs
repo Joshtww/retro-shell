@@ -16,6 +16,8 @@ pub struct Dc<'a> {
     pub hits: Vec<(R, Hit)>,
     pub hover: Option<Hit>,
     pub scale: f32,
+    /// Monitor index of the surface being drawn.
+    pub mon: usize,
 }
 
 impl Dc<'_> {
@@ -252,7 +254,10 @@ impl App {
             ThemeKind::Classic => {}
         }
 
-        // icons (column-major flow)
+        // icons (column-major flow), on the primary monitor only
+        if dc.mon != 0 {
+            return;
+        }
         let ip = icon_px(self.settings.icon_size);
         let cell_w = ip + 44.0;
         let cell_h = ip + 6.0 + 32.0 + 14.0;
@@ -350,7 +355,10 @@ impl App {
         }
         let t = self.settings.theme;
         if role != Role::ClassicTaskbar {
-            draw_wallpaper(dc.cv, t, self.accent(), self.screen.0 as f32, self.screen.1 as f32, -wr.left as f32, -wr.top as f32);
+            // the wallpaper continues under the translucent bar: draw it in monitor coordinates
+            let m = self.mons.get(dc.mon).map_or(RECT::default(), |m| m.rect);
+            let (mw, mh) = ((m.right - m.left) as f32, (m.bottom - m.top) as f32);
+            draw_wallpaper(dc.cv, t, self.accent(), mw, mh, -(wr.left - m.left) as f32, -(wr.top - m.top) as f32);
         }
         dc.ui();
         match role {
@@ -362,6 +370,7 @@ impl App {
     }
 
     fn draw_classic_taskbar(&self, dc: &mut Dc) {
+        let tasks = self.tasks_on(dc.mon);
         let (lw, lh) = dc.logical();
         let fam = CLASSIC_FONT;
         dc.cv.vgrad(R::new(0.0, 0.0, lw, lh), 0.0, &[(0.0, hex(0x3f8cf0)), (0.1, hex(0x245edb)), (0.5, hex(0x2257d5)), (1.0, hex(0x1a48b8))]);
@@ -406,11 +415,11 @@ impl App {
         // task buttons
         let x0 = 110.0;
         let avail = tr.x - 6.0 - x0;
-        let n = self.tasks.len();
+        let n = tasks.len();
         if n > 0 {
             let gap = 4.0;
             let bw = ((avail - gap * (n as f32 - 1.0)) / n as f32).min(170.0).max(28.0);
-            for (i, tk) in self.tasks.iter().enumerate() {
+            for (i, tk) in tasks.iter().enumerate() {
                 let x = x0 + i as f32 * (bw + gap);
                 if x + bw > tr.x {
                     break;
@@ -442,12 +451,13 @@ impl App {
     }
 
     fn draw_calm_dock(&self, dc: &mut Dc) {
+        let tasks = self.tasks_on(dc.mon);
         let (lw, lh) = dc.logical();
         let fam = CALM_FONT;
         let accent = self.accent();
         let ink = hex(CALM_INK);
         let pins = self.dock_pins();
-        let n_run = self.tasks.len();
+        let n_run = tasks.len();
         let item = 46.0;
         let gap = 6.0;
         let mut w = 10.0 + item + gap + 9.0 + gap;
@@ -494,7 +504,7 @@ impl App {
             dc.cv.fill(R::new(x + 4.0, dock.y + 18.0, 1.0, 28.0), hexa(CALM_INK, 0.12));
             x += 9.0 + gap;
         }
-        for tk in &self.tasks {
+        for tk in &tasks {
             let r = R::new(x, iy, item, item);
             let active = self.is_fg(tk.hwnd);
             if active {
@@ -532,8 +542,8 @@ impl App {
         let fam = DUSK_FONT;
         dc.cv.fill(R::new(0.0, 0.0, lw, lh), hexa(0x0e121e, 0.55));
         let active = self
-            .tasks
-            .iter()
+            .tasks_on(dc.mon)
+            .into_iter()
             .find(|t| self.is_fg(t.hwnd))
             .map(|t| t.title.clone())
             .unwrap_or_else(|| "Desktop".into());
@@ -550,10 +560,11 @@ impl App {
     }
 
     fn draw_dusk_dock(&self, dc: &mut Dc) {
+        let tasks = self.tasks_on(dc.mon);
         let (_lw, lh) = dc.logical();
         let accent = self.accent();
         let pins = self.dock_pins();
-        let n_run = self.tasks.len();
+        let n_run = tasks.len();
         let item = 48.0;
         let gap = 6.0;
         let mut hgt = 10.0 + item + gap + 9.0 + gap + pins.len() as f32 * (item + gap);
@@ -594,7 +605,7 @@ impl App {
             dc.cv.fill(R::new(dock.x + 18.0, y + 4.0, 28.0, 1.0), hexa(0xffffff, 0.12));
             y += 9.0 + gap;
         }
-        for tk in &self.tasks {
+        for tk in &tasks {
             let r = R::new(ix, y, item, item);
             let active = self.is_fg(tk.hwnd);
             if active {

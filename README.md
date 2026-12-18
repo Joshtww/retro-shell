@@ -31,6 +31,15 @@ This produces `target\release\retro-shell.exe`, a single exe of about 600 KB. It
 - Desktop: click to select, double-click to open. Right-click (or right-click Start) opens a menu with Settings, Refresh, Back to Windows and Exit.
 - Gear icon (tray or launcher): opens Settings, with Theme, Scale, Desktop icon size, Accent and Start with Windows. Settings are saved to `%LOCALAPPDATA%\RetroShell\settings.json`.
 
+### Multiple monitors
+
+- Every monitor gets its own wallpaper and its own bar or dock (Dusk gets both its top bar and its dock).
+- Each bar shows only the windows on that monitor. A window's button moves when the window moves to another monitor.
+- Desktop icons are shown on the primary monitor only.
+- Start opens on the monitor whose Start button was clicked.
+- Scale follows each monitor's DPI, except Classic, which uses a fixed 150% by default.
+- Plugging a monitor in or out, or changing its scale, rebuilds the layout automatically.
+
 ## Getting the taskbar back (safety)
 
 The real taskbar is restored on all of these:
@@ -63,12 +72,12 @@ How it hides the taskbar: it sets the taskbar's AppBar state to auto-hide, which
 | `src/theme.rs` | palettes and the procedural wallpapers |
 | `src/gfx.rs` | small Direct2D/DirectWrite wrapper |
 | `src/icons.rs` | async icon extraction (worker threads, never on the UI thread) |
+| `src/monitors.rs` | display enumeration (primary first) and window → monitor lookup |
 | `src/tasks.rs` | Alt-Tab-style window list with WinEvent hooks |
 | `src/programs.rs` | Start Menu and AppsFolder scan, search, launching, desktop items |
 
 ## Known gaps (Stage 2)
 
-- **Multi-monitor:** the shell covers the primary monitor only. Secondary-monitor taskbars are hidden, so windows there are reachable only from the primary taskbar.
 - **Tray icons of other apps:** not shown. The tray has only our clock and settings.
 - **Fullscreen apps:** basic only. On `ABN_FULLSCREENAPP` the bars drop below the fullscreen window.
 - **Show desktop (Win+D):** our bar can be briefly hidden during the minimize-all animation.

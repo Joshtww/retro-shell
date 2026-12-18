@@ -4,6 +4,7 @@ mod app;
 mod draw;
 mod gfx;
 mod icons;
+mod monitors;
 mod programs;
 mod safety;
 mod settings;

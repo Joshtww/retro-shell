@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::{Canvas, R};
 use crate::icons::{self, Icon};
+use crate::monitors::{self, Mon};
 use crate::programs::{self, DesktopItem, Program};
 use crate::safety;
 use crate::settings::{self, IconSize, Settings, ThemeKind};
@@ -40,6 +41,7 @@ const HOTKEY_TOGGLE: i32 = 1;
 const TIMER_CLOCK: usize = 1;
 const TIMER_ICONS: usize = 2;
 const TIMER_PLACE: usize = 3;
+const TIMER_RELAYOUT: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
@@ -110,6 +112,14 @@ pub struct Surf {
     pub hits: Vec<(R, Hit)>,
     pub hover: Option<Hit>,
     pub tracking: bool,
+    /// Index into `App::mons` of the monitor this surface is on.
+    pub mon: usize,
+}
+
+impl Surf {
+    fn new(hwnd: HWND, kind: Kind, mon: usize) -> Surf {
+        Surf { hwnd, kind, cv: None, hits: vec![], hover: None, tracking: false, mon }
+    }
 }
 
 pub enum Cmd {
@@ -126,18 +136,22 @@ pub enum Cmd {
     Exit,
     LogOff,
     RedrawAll,
-    Fullscreen(bool),
+    Fullscreen(usize, bool),
+    ResizeSettings(Option<(i32, i32)>),
 }
 
 pub struct App {
     pub settings: Settings,
     pub scale: f32,
     pub dpi: u32,
-    pub screen: (i32, i32),
+    pub mons: Vec<Mon>,
     pub ctrl: HWND,
-    pub desktop: HWND,
-    pub bars: Vec<(HWND, Role)>,
+    pub desktops: Vec<HWND>,
+    /// (window, role, monitor index)
+    pub bars: Vec<(HWND, Role, usize)>,
     pub launcher: HWND,
+    /// Monitor the launcher opens on (the one whose Start was clicked).
+    pub launcher_mon: usize,
     pub settings_wnd: Option<HWND>,
     pub surfs: HashMap<isize, Surf>,
     pub shell_on: bool,
@@ -145,6 +159,8 @@ pub struct App {
     pub task_icons: RefCell<HashMap<isize, Option<Rc<Icon>>>>,
     pub last_fg: isize,
     pub task_min: Vec<bool>,
+    /// Monitor index of each entry of `tasks`.
+    pub task_mon: Vec<usize>,
     pub programs: Vec<Program>,
     pub pins: Vec<usize>,
     pub desk_items: Vec<DesktopItem>,
@@ -257,13 +273,13 @@ fn appbar_remove(h: HWND) {
     }
 }
 
-fn appbar_place(h: HWND, edge: u32, px: i32, screen: (i32, i32), force: bool) {
+fn appbar_place(h: HWND, edge: u32, px: i32, mon: RECT, force: bool) {
     unsafe {
         let mut abd = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             hWnd: h,
             uEdge: edge,
-            rc: RECT { left: 0, top: 0, right: screen.0, bottom: screen.1 },
+            rc: mon,
             ..Default::default()
         };
         let fix = |rc: &mut RECT| match edge {
@@ -306,7 +322,7 @@ fn desktop_insert_after(me: HWND) -> HWND {
             let mut cls = [0u16; 32];
             let n = GetClassNameW(prev, &mut cls);
             let c = String::from_utf16_lossy(&cls[..n as usize]);
-            if prev == me || c == "WorkerW" {
+            if prev == me || c == "WorkerW" || c == "RetroShellDesktop" {
                 prev = GetWindow(prev, GW_HWNDPREV).unwrap_or_default();
                 continue;
             }
@@ -336,18 +352,11 @@ pub fn run() -> i32 {
     register_class(w!("RetroShellSettings"), false);
 
     let settings = Settings::load();
-    let dpi = unsafe { GetDpiForSystem() };
-    let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let mons = monitors::enumerate();
+    let dpi = mons[0].dpi;
     let scale = settings.effective_scale(dpi);
 
     let ctrl = create(w!("RetroShellCtrl"), w!("Retro Shell"), WS_EX_TOOLWINDOW, WS_POPUP, (0, 0, 0, 0));
-    let desktop = create(
-        w!("RetroShellDesktop"),
-        w!("Retro Shell Desktop"),
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        WS_POPUP,
-        (0, 0, screen.0, screen.1),
-    );
     let launcher = create(
         w!("RetroShellLauncher"),
         w!("Retro Shell Launcher"),
@@ -360,8 +369,8 @@ pub fn run() -> i32 {
     icons::NOTIFY.store(key(ctrl), std::sync::atomic::Ordering::Relaxed);
 
     let mut surfs = HashMap::new();
-    for (h, k) in [(ctrl, Kind::Controller), (desktop, Kind::Desktop), (launcher, Kind::Launcher)] {
-        surfs.insert(key(h), Surf { hwnd: h, kind: k, cv: None, hits: vec![], hover: None, tracking: false });
+    for (h, k) in [(ctrl, Kind::Controller), (launcher, Kind::Launcher)] {
+        surfs.insert(key(h), Surf::new(h, k, 0));
     }
 
     let st = unsafe { GetLocalTime() };
@@ -369,11 +378,12 @@ pub fn run() -> i32 {
         settings,
         scale,
         dpi,
-        screen,
+        mons,
         ctrl,
-        desktop,
+        desktops: vec![],
         bars: vec![],
         launcher,
+        launcher_mon: 0,
         settings_wnd: None,
         surfs,
         shell_on: false,
@@ -381,6 +391,7 @@ pub fn run() -> i32 {
         task_icons: RefCell::new(HashMap::new()),
         last_fg: 0,
         task_min: vec![],
+        task_mon: vec![],
         programs: vec![],
         pins: vec![],
         desk_items: programs::desktop_items(),
@@ -498,19 +509,22 @@ fn run_cmd(c: Cmd) {
         Cmd::TaskMenu(h, x, y) => task_menu(h, x, y),
         Cmd::ShellMenu(x, y) => shell_menu(x, y),
         Cmd::ToggleLauncher => {
-            let Some((vis, recently, bounce)) = with_app(|a| {
+            let Some((vis, recently, bounce, moved)) = with_app(|a| {
                 let bounce = a.last_toggle.elapsed().as_millis() < 350;
                 if !bounce {
                     a.last_toggle = Instant::now();
                 }
-                (a.launcher_visible, a.launcher_hidden_at.elapsed().as_millis() < 250, bounce)
+                let moved = a.surfs.get(&key(a.launcher)).is_some_and(|s| s.mon != a.launcher_mon);
+                (a.launcher_visible, a.launcher_hidden_at.elapsed().as_millis() < 250 && !moved, bounce, moved)
             }) else {
                 return;
             };
             if bounce {
                 return;
             }
-            if vis {
+            if vis && moved {
+                show_launcher();
+            } else if vis {
                 run_cmd(Cmd::HideLauncher);
             } else if !recently {
                 show_launcher();
@@ -533,6 +547,7 @@ fn run_cmd(c: Cmd) {
             }
         }
         Cmd::ShowSettings => show_settings(),
+        Cmd::ResizeSettings(at) => resize_settings(at),
         Cmd::Relayout => relayout(),
         Cmd::PlaceBars => place_bars(),
         Cmd::ToggleShell => toggle_shell(),
@@ -552,9 +567,9 @@ fn run_cmd(c: Cmd) {
                 let _ = ExitWindowsEx(EWX_LOGOFF, SHUTDOWN_REASON(0));
             }
         },
-        Cmd::Fullscreen(on) => {
+        Cmd::Fullscreen(m, on) => {
             let bars = with_app(|a| a.bars.clone()).unwrap_or_default();
-            for (b, _) in bars {
+            for (b, _, _) in bars.into_iter().filter(|b| b.2 == m) {
                 unsafe {
                     let _ = SetWindowPos(
                         b,
@@ -581,22 +596,38 @@ fn redraw_bars() {
 }
 
 fn relayout() {
-    // 1. compute + detach old bars
-    let Some((old, new_roles, scale, screen, desktop, shell_on, settings_wnd)) = with_app(|a| {
+    // 1. re-read the monitors, detach old bars (desktops are reused by index)
+    let Some((old, old_desks, new_roles, mons, shell_on)) = with_app(|a| {
+        a.mons = monitors::enumerate();
+        a.dpi = a.mons[0].dpi;
         a.scale = a.settings.effective_scale(a.dpi);
-        a.screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        if a.launcher_mon >= a.mons.len() {
+            a.launcher_mon = 0;
+        }
         let old: Vec<HWND> = a.bars.drain(..).map(|b| b.0).collect();
         for h in &old {
+            a.surfs.remove(&key(*h));
+        }
+        let desks = std::mem::take(&mut a.desktops);
+        for h in &desks {
             a.surfs.remove(&key(*h));
         }
         for s in a.surfs.values_mut() {
             s.cv = None; // fonts/scale may change
             s.hits.clear();
         }
-        (old, roles(a.settings.theme), a.scale, a.screen, a.desktop, a.shell_on, a.settings_wnd)
+        (old, desks, roles(a.settings.theme), a.mons.clone(), a.shell_on)
     }) else {
         return;
     };
+    safety::log(&format!(
+        "layout: {} monitor(s) {}",
+        mons.len(),
+        mons.iter()
+            .map(|m| format!("[{},{} {}x{} dpi {}{}]", m.rect.left, m.rect.top, m.size().0, m.size().1, m.dpi, if m.primary { " primary" } else { "" }))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
     run_cmd(Cmd::HideLauncher);
     for h in old {
         unregister_bar(h);
@@ -604,42 +635,67 @@ fn relayout() {
             let _ = DestroyWindow(h);
         }
     }
-    // 2. create new bars (hidden)
+    // 2. one desktop per monitor (reuse existing windows), all bars per monitor
+    let mut desks = Vec::new();
+    let mut fresh_desks = Vec::new();
+    for (i, m) in mons.iter().enumerate() {
+        let (w, h) = m.size();
+        let d = match old_desks.get(i) {
+            Some(d) => *d,
+            None => {
+                let d = create(
+                    w!("RetroShellDesktop"),
+                    w!("Retro Shell Desktop"),
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    WS_POPUP,
+                    (m.rect.left, m.rect.top, w, h),
+                );
+                fresh_desks.push(d);
+                d
+            }
+        };
+        unsafe {
+            let _ = SetWindowPos(d, Some(desktop_insert_after(d)), m.rect.left, m.rect.top, w, h, SWP_NOACTIVATE);
+        }
+        desks.push(d);
+    }
+    for d in old_desks.iter().skip(mons.len()) {
+        unsafe {
+            let _ = DestroyWindow(*d);
+        }
+    }
     let mut created = Vec::new();
-    for r in new_roles {
-        let h = create(
-            w!("RetroShellBar"),
-            w!("Retro Shell Bar"),
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            WS_POPUP,
-            (0, 0, 10, 10),
-        );
-        created.push((h, r));
+    for i in 0..mons.len() {
+        for r in &new_roles {
+            let h = create(
+                w!("RetroShellBar"),
+                w!("Retro Shell Bar"),
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                WS_POPUP,
+                (mons[i].rect.left, mons[i].rect.top, 10, 10),
+            );
+            created.push((h, *r, i));
+        }
     }
     with_app(|a| {
-        for (h, r) in &created {
-            a.bars.push((*h, *r));
-            a.surfs.insert(key(*h), Surf { hwnd: *h, kind: Kind::Bar(*r), cv: None, hits: vec![], hover: None, tracking: false });
+        for (i, d) in desks.iter().enumerate() {
+            a.surfs.insert(key(*d), Surf::new(*d, Kind::Desktop, i));
+        }
+        a.desktops = desks.clone();
+        for (h, r, i) in &created {
+            a.bars.push((*h, *r, *i));
+            a.surfs.insert(key(*h), Surf::new(*h, Kind::Bar(*r), *i));
         }
     });
-    unsafe {
-        let _ = SetWindowPos(
-            desktop,
-            Some(desktop_insert_after(desktop)),
-            0,
-            0,
-            screen.0,
-            screen.1,
-            SWP_NOACTIVATE,
-        );
-        if let Some(sw) = settings_wnd {
-            let (w, h) = settings_size(scale);
-            let _ = SetWindowPos(sw, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-    }
+    run_cmd(Cmd::ResizeSettings(None));
     if shell_on {
+        for d in &fresh_desks {
+            unsafe {
+                let _ = ShowWindow(*d, SW_SHOWNA);
+            }
+        }
         place_bars();
-        for (h, _) in &created {
+        for (h, _, _) in &created {
             unsafe {
                 let _ = ShowWindow(*h, SW_SHOWNA);
             }
@@ -652,25 +708,30 @@ fn relayout() {
 /// appbar notification: ABN_POSCHANGED is deferred through TIMER_PLACE, because
 /// calling SHAppBarMessage re-entrantly deadlocks with Explorer.
 fn place_bars() {
-    let Some((bars, scale, screen, on, newly)) = with_app(|a| {
+    let Some((bars, on, newly)) = with_app(|a| {
         let newly: Vec<HWND> = a.bars.iter().map(|b| b.0).filter(|h| !a.registered.contains(&key(*h))).collect();
         for h in &newly {
             a.registered.insert(key(*h));
         }
-        (a.bars.clone(), a.scale, a.screen, a.shell_on, newly)
+        let bars: Vec<(HWND, Role, RECT, f32)> = a
+            .bars
+            .iter()
+            .filter_map(|(h, r, m)| a.mons.get(*m).map(|mon| (*h, *r, mon.rect, a.mon_scale(*m))))
+            .collect();
+        (bars, a.shell_on, newly)
     }) else {
         return;
     };
     if !on {
         return;
     }
-    for (h, r) in bars {
+    for (h, r, rect, scale) in bars {
         let (edge, th) = r.spec();
         let fresh = newly.contains(&h);
         if fresh {
             appbar_new(h);
         }
-        appbar_place(h, edge, (th * scale).round() as i32, screen, fresh);
+        appbar_place(h, edge, (th * scale).round() as i32, rect, fresh);
     }
 }
 
@@ -682,15 +743,17 @@ fn unregister_bar(h: HWND) {
 }
 
 fn toggle_shell() {
-    let Some((on, bars, desktop)) = with_app(|a| (a.shell_on, a.bars.clone(), a.desktop)) else { return };
+    let Some((on, bars, desktops)) = with_app(|a| (a.shell_on, a.bars.clone(), a.desktops.clone())) else { return };
     if on {
         run_cmd(Cmd::HideLauncher);
         unsafe {
-            for (b, _) in &bars {
+            for (b, _, _) in &bars {
                 let _ = ShowWindow(*b, SW_HIDE);
                 unregister_bar(*b);
             }
-            let _ = ShowWindow(desktop, SW_HIDE);
+            for d in &desktops {
+                let _ = ShowWindow(*d, SW_HIDE);
+            }
         }
         safety::restore_taskbar();
         with_app(|a| a.shell_on = false);
@@ -700,9 +763,11 @@ fn toggle_shell() {
         with_app(|a| a.shell_on = true);
         place_bars();
         unsafe {
-            let _ = SetWindowPos(desktop, Some(desktop_insert_after(desktop)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            let _ = ShowWindow(desktop, SW_SHOWNA);
-            for (b, _) in &bars {
+            for d in &desktops {
+                let _ = SetWindowPos(*d, Some(desktop_insert_after(*d)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                let _ = ShowWindow(*d, SW_SHOWNA);
+            }
+            for (b, _, _) in &bars {
                 let _ = ShowWindow(*b, SW_SHOWNA);
             }
         }
@@ -727,14 +792,24 @@ fn show_launcher() {
         a.scroll = 0;
         a.update_results();
         a.launcher_visible = true;
-        let s = a.scale;
+        let mi = a.launcher_mon.min(a.mons.len() - 1);
+        let m = a.mons[mi];
+        let s = a.mon_scale(mi);
+        if let Some(sf) = a.surfs.get_mut(&key(a.launcher)) {
+            if sf.mon != mi {
+                sf.mon = mi;
+                sf.cv = None;
+                sf.hits.clear();
+            }
+        }
         let (lw, lh) = launcher_size(a.settings.theme);
         let (w, h) = ((lw * s).round() as i32, (lh * s).round() as i32);
-        let (sw, sh) = a.screen;
+        let (sw, sh) = m.size();
+        let (ox, oy) = (m.rect.left, m.rect.top);
         let r = match a.settings.theme {
-            ThemeKind::Classic => (0, sh - (40.0 * s).round() as i32 - h, w, h),
-            ThemeKind::Calm => ((sw - w) / 2, sh - (100.0 * s).round() as i32 - h, w, h),
-            ThemeKind::Dusk => ((96.0 * s).round() as i32, ((150.0 * s).round() as i32).min(sh - h - 10), w, h),
+            ThemeKind::Classic => (ox, oy + sh - (40.0 * s).round() as i32 - h, w, h),
+            ThemeKind::Calm => (ox + (sw - w) / 2, oy + sh - (100.0 * s).round() as i32 - h, w, h),
+            ThemeKind::Dusk => (ox + (96.0 * s).round() as i32, oy + ((150.0 * s).round() as i32).min(sh - h - 10), w, h),
         };
         (a.launcher, r)
     }) else {
@@ -760,26 +835,55 @@ fn settings_size(scale: f32) -> (i32, i32) {
 
 fn show_settings() {
     run_cmd(Cmd::HideLauncher);
-    let Some((existing, scale, screen)) = with_app(|a| (a.settings_wnd, a.scale, a.screen)) else { return };
+    let Some((existing, scale, mon)) = with_app(|a| (a.settings_wnd, a.mon_scale(0), a.mons[0])) else { return };
     if let Some(h) = existing {
         tasks::activate(key(h));
         return;
     }
     let (w, h) = settings_size(scale);
+    let (sw, sh) = mon.size();
     let hwnd = create(
         w!("RetroShellSettings"),
         w!("Retro Shell Settings"),
         WINDOW_EX_STYLE(0),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        ((screen.0 - w) / 2, (screen.1 - h) / 2, w, h),
+        (mon.rect.left + (sw - w) / 2, mon.rect.top + (sh - h) / 2, w, h),
     );
     with_app(|a| {
         a.settings_wnd = Some(hwnd);
-        a.surfs.insert(key(hwnd), Surf { hwnd, kind: Kind::Settings, cv: None, hits: vec![], hover: None, tracking: false });
+        a.surfs.insert(key(hwnd), Surf::new(hwnd, Kind::Settings, 0));
     });
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Fit the settings window to the scale of the monitor it is on now
+/// (after a relayout or after being dragged to a monitor with another DPI).
+fn resize_settings(at: Option<(i32, i32)>) {
+    let Some(Some((hwnd, scale))) = with_app(|a| {
+        let hwnd = a.settings_wnd?;
+        let m = monitors::index_of_window(&a.mons, hwnd);
+        if let Some(s) = a.surfs.get_mut(&key(hwnd)) {
+            s.mon = m;
+            s.cv = None;
+        }
+        Some((hwnd, a.mon_scale(m)))
+    }) else {
+        return;
+    };
+    let (w, h) = settings_size(scale);
+    unsafe {
+        match at {
+            Some((x, y)) => {
+                let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            None => {
+                let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
@@ -898,6 +1002,11 @@ impl App {
             self.task_min = mins;
             fg_changed = true;
         }
+        let tm: Vec<usize> = self.tasks.iter().map(|t| monitors::index_of_window(&self.mons, hw(t.hwnd))).collect();
+        if tm != self.task_mon {
+            self.task_mon = tm;
+            fg_changed = true;
+        }
         let live: Vec<isize> = self.tasks.iter().map(|t| t.hwnd).collect();
         self.task_icons.borrow_mut().retain(|k, _| {
             let keep = live.contains(k);
@@ -910,12 +1019,28 @@ impl App {
             self.task_icons.borrow_mut().entry(*h).or_insert(None);
         }
         if changed || fg_changed {
-            for (b, _) in &self.bars {
+            for (b, _, _) in &self.bars {
                 unsafe {
                     let _ = InvalidateRect(Some(*b), None, false);
                 }
             }
         }
+    }
+
+    /// UI scale on monitor `m` (Classic: fixed unless overridden; else its DPI).
+    pub fn mon_scale(&self, m: usize) -> f32 {
+        self.settings.effective_scale(self.mons.get(m).map_or(self.dpi, |x| x.dpi))
+    }
+
+    /// Windows whose taskbar button belongs on monitor `m`.
+    pub fn tasks_on(&self, m: usize) -> Vec<&Task> {
+        let single = self.mons.len() <= 1;
+        self.tasks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| single || self.task_mon.get(*i).copied().unwrap_or(0) == m)
+            .map(|(_, t)| t)
+            .collect()
     }
 
     pub fn task_icon(&self, h: isize) -> Option<Rc<Icon>> {
@@ -936,7 +1061,7 @@ impl App {
         let mut ok = true;
         if let Some(cv) = s.cv.as_mut() {
             cv.begin();
-            let mut dc = crate::draw::Dc { cv, hits: Vec::new(), hover: s.hover.clone(), scale: self.scale };
+            let mut dc = crate::draw::Dc { cv, hits: Vec::new(), hover: s.hover.clone(), scale: self.mon_scale(s.mon), mon: s.mon };
             match s.kind {
                 Kind::Desktop => self.draw_desktop(&mut dc),
                 Kind::Bar(r) => self.draw_bar(&mut dc, r, s.hwnd),
@@ -960,7 +1085,8 @@ impl App {
 
     fn hit_at(&self, h: isize, x: i32, y: i32) -> Option<Hit> {
         let s = self.surfs.get(&h)?;
-        let (lx, ly) = (x as f32 / self.scale, y as f32 / self.scale);
+        let sc = self.mon_scale(s.mon);
+        let (lx, ly) = (x as f32 / sc, y as f32 / sc);
         s.hits.iter().rev().find(|(r, _)| r.contains(lx, ly)).map(|(_, h)| h.clone())
     }
 
@@ -1022,7 +1148,14 @@ impl App {
             return cmds;
         }
         match hit {
-            Hit::Start => cmds.push(Cmd::ToggleLauncher),
+            Hit::Start => {
+                if let Some(s) = self.surfs.get(&key(hwnd)) {
+                    if matches!(s.kind, Kind::Bar(_)) {
+                        self.launcher_mon = s.mon;
+                    }
+                }
+                cmds.push(Cmd::ToggleLauncher)
+            }
             Hit::Task(h) => cmds.push(Cmd::TaskClick(h)),
             Hit::Pin(i) | Hit::Prog(i) => cmds.extend(self.launch_prog(i)),
             Hit::Recent(i) => {
@@ -1170,6 +1303,13 @@ impl App {
                     }
                     return (Some(LRESULT(0)), vec![Cmd::PlaceBars]);
                 }
+                if id == TIMER_RELAYOUT {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), id);
+                    }
+                    safety::log("display change -> relayout");
+                    return (Some(LRESULT(0)), vec![Cmd::Relayout]);
+                }
                 if id == TIMER_ICONS {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), id);
@@ -1186,7 +1326,8 @@ impl App {
                     if self.shell_on {
                         safety::enforce_hidden();
                     }
-                    if st.wSecond % 3 == 0 {
+                    {
+                        // cheap; also catches windows moved between monitors by keyboard
                         self.refresh_tasks();
                     }
                     if PANIC_TEST.load(std::sync::atomic::Ordering::Relaxed)
@@ -1217,7 +1358,32 @@ impl App {
                 }
                 (Some(LRESULT(0)), vec![Cmd::RedrawAll])
             }
-            WM_DISPLAYCHANGE if kind == Kind::Controller => (Some(LRESULT(0)), vec![Cmd::Relayout]),
+            // Monitors added/removed/moved, or a monitor's DPI changed (our desktop
+            // windows never move, so their WM_DPICHANGED means exactly that).
+            WM_DISPLAYCHANGE if kind == Kind::Controller => {
+                unsafe {
+                    SetTimer(Some(self.ctrl), TIMER_RELAYOUT, 500, None);
+                }
+                (Some(LRESULT(0)), vec![])
+            }
+            WM_DPICHANGED if kind == Kind::Desktop => {
+                unsafe {
+                    SetTimer(Some(self.ctrl), TIMER_RELAYOUT, 500, None);
+                }
+                (Some(LRESULT(0)), vec![])
+            }
+            WM_DPICHANGED if kind == Kind::Settings => {
+                let r = unsafe { &*(lp.0 as *const RECT) };
+                (Some(LRESULT(0)), vec![Cmd::ResizeSettings(Some((r.left, r.top)))])
+            }
+            // bars/launcher are placed by us in physical pixels: ignore the suggestion
+            WM_DPICHANGED => (Some(LRESULT(0)), vec![]),
+            WM_SETTINGCHANGE if kind == Kind::Controller && wp.0 as u32 == SPI_SETWORKAREA.0 => {
+                unsafe {
+                    SetTimer(Some(self.ctrl), TIMER_PLACE, 300, None);
+                }
+                (None, vec![])
+            }
             WM_APPBAR => {
                 match wp.0 as u32 {
                     ABN_POSCHANGED => {
@@ -1226,7 +1392,10 @@ impl App {
                         }
                         return (Some(LRESULT(0)), vec![]);
                     }
-                    ABN_FULLSCREENAPP => return (Some(LRESULT(0)), vec![Cmd::Fullscreen(lp.0 != 0)]),
+                    ABN_FULLSCREENAPP => {
+                        let m = self.surfs.get(&h).map_or(0, |s| s.mon);
+                        return (Some(LRESULT(0)), vec![Cmd::Fullscreen(m, lp.0 != 0)]);
+                    }
                     _ => {}
                 }
                 (Some(LRESULT(0)), vec![])
@@ -1338,7 +1507,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             WM_WINDOWPOSCHANGING => {
-                let is_desktop = with_app(|a| a.desktop == hwnd).unwrap_or(false);
+                let is_desktop = with_app(|a| a.desktops.contains(&hwnd)).unwrap_or(false);
                 if is_desktop {
                     let wp_ = &mut *(lp.0 as *mut WINDOWPOS);
                     if wp_.flags.0 & SWP_NOZORDER.0 == 0 {
