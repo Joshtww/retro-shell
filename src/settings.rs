@@ -49,6 +49,8 @@ pub struct Settings {
     /// Index into the theme's accent list.
     pub accent_calm: usize,
     pub accent_dusk: usize,
+    #[serde(default)]
+    pub accent_classic: usize,
     pub accent_mist: usize,
     pub accent_aurora: usize,
     pub start_with_windows: bool,
@@ -87,6 +89,7 @@ impl Default for Settings {
             icon_size: IconSize::Medium,
             accent_calm: 0,
             accent_dusk: 0,
+            accent_classic: 0,
             accent_mist: 0,
             accent_aurora: 0,
             start_with_windows: false,

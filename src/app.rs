@@ -1993,7 +1993,7 @@ impl App {
     pub fn accent_of(&self, t: ThemeKind) -> crate::gfx::C {
         use crate::theme::*;
         match t {
-            ThemeKind::Classic => crate::gfx::hex(0x316ac5),
+            ThemeKind::Classic => crate::gfx::hex(classic_scheme(self.settings.accent_classic).sel),
             ThemeKind::Calm => crate::gfx::hex(CALM_ACCENTS[self.settings.accent_calm % 4]),
             ThemeKind::Dusk => crate::gfx::hex(DUSK_ACCENTS[self.settings.accent_dusk % 4]),
             ThemeKind::Mist => crate::gfx::hex(MIST_ACCENTS[self.settings.accent_mist % 4]),
@@ -2457,7 +2457,7 @@ impl App {
                     ThemeKind::Dusk => self.settings.accent_dusk = i,
                     ThemeKind::Mist => self.settings.accent_mist = i,
                     ThemeKind::Aurora => self.settings.accent_aurora = i,
-                    ThemeKind::Classic => {}
+                    ThemeKind::Classic => self.settings.accent_classic = i,
                 }
                 self.settings.save();
                 cmds.push(Cmd::RedrawAll);

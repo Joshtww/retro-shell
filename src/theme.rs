@@ -5,6 +5,103 @@ use crate::settings::ThemeKind;
 
 pub const CALM_ACCENTS: [u32; 4] = [0x6e8b77, 0x7a8fa6, 0xb07d62, 0x8a7fa0];
 pub const DUSK_ACCENTS: [u32; 4] = [0x9db4ff, 0x7fd1c7, 0xf2c27b, 0xe8a5b8];
+
+/// Colour schemes of the Classic theme: blue, olive, silver and plum.
+pub struct ClassicScheme {
+    /// taskbar gradient, top to bottom
+    pub bar: [u32; 4],
+    /// tray area gradient and its left edge
+    pub tray: [u32; 3],
+    pub tray_edge: u32,
+    /// task buttons: normal, hovered, pressed (fill, edge)
+    pub btn: (u32, u32),
+    pub btn_hov: (u32, u32),
+    pub btn_on: (u32, u32),
+    /// text and glyphs on the taskbar
+    pub fg: u32,
+    /// Start menu: frame, header gradient, right column, its edge, selection, dark text, footer
+    pub menu: u32,
+    pub head: [u32; 3],
+    pub side: u32,
+    pub side_edge: u32,
+    pub sel: u32,
+    pub navy: u32,
+    pub foot: [u32; 2],
+}
+
+pub const CLASSIC_SCHEMES: [ClassicScheme; 4] = [
+    ClassicScheme {
+        bar: [0x3f8cf0, 0x245edb, 0x2257d5, 0x1a48b8],
+        tray: [0x18a0f0, 0x0f8ee0, 0x0b76cc],
+        tray_edge: 0x0a3f9c,
+        btn: (0x4d95f2, 0x2f6fe0),
+        btn_hov: (0x6aaaf8, 0x3d7fea),
+        btn_on: (0x1b4cb6, 0x0f3a9c),
+        fg: 0xffffff,
+        menu: 0x1c50c4,
+        head: [0x1f6ae0, 0x1556cc, 0x0f47b5],
+        side: 0xd3e5fa,
+        side_edge: 0x95bdee,
+        sel: 0x316ac5,
+        navy: 0x0a246a,
+        foot: [0x1f6ae0, 0x1046b8],
+    },
+    ClassicScheme {
+        bar: [0xb4c98c, 0x93ab63, 0x89a259, 0x6c8540],
+        tray: [0xa9c07e, 0x97af69, 0x7f984f],
+        tray_edge: 0x5d7236,
+        btn: (0xa6be78, 0x84a050),
+        btn_hov: (0xbbd290, 0x92ad5e),
+        btn_on: (0x5f7a36, 0x4a5f28),
+        fg: 0xffffff,
+        menu: 0x6c8742,
+        head: [0x9ab26a, 0x7f9a50, 0x6a8540],
+        side: 0xe9efd8,
+        side_edge: 0xb7c897,
+        sel: 0x6b8a3c,
+        navy: 0x2f3d16,
+        foot: [0x8aa25a, 0x5f7a36],
+    },
+    ClassicScheme {
+        bar: [0xf2f2f7, 0xd6d6e1, 0xc8c8d6, 0xa9a9bd],
+        tray: [0xf6f6fa, 0xe4e4ec, 0xd2d2de],
+        tray_edge: 0x8f8fa6,
+        btn: (0xfafafd, 0xdcdce6),
+        btn_hov: (0xffffff, 0xe8e8f0),
+        btn_on: (0xaeaec2, 0x80809a),
+        fg: 0x1d1d2c,
+        menu: 0x8a8aa4,
+        head: [0xb9b9cc, 0x9d9db4, 0x88889f],
+        side: 0xeeeef4,
+        side_edge: 0xc6c6d6,
+        sel: 0x5d6b9e,
+        navy: 0x26263e,
+        foot: [0xa0a0b6, 0x7a7a94],
+    },
+    ClassicScheme {
+        bar: [0x9c6dd2, 0x7b48ba, 0x7343b1, 0x5c3396],
+        tray: [0x8f61d2, 0x8052c4, 0x6b40af],
+        tray_edge: 0x4a2580,
+        btn: (0x9a72dc, 0x7c52c4),
+        btn_hov: (0xb18be8, 0x8c62d2),
+        btn_on: (0x55308f, 0x3f2270),
+        fg: 0xffffff,
+        menu: 0x5c3396,
+        head: [0x8a5cd0, 0x7044b8, 0x5c3396],
+        side: 0xede4f8,
+        side_edge: 0xc4b0e6,
+        sel: 0x7a4fc0,
+        navy: 0x2e1650,
+        foot: [0x7a4fc0, 0x55308f],
+    },
+];
+
+/// Swatches for the Classic schemes in Settings (each taskbar's main colour).
+pub const CLASSIC_ACCENTS: [u32; 4] = [0x245edb, 0x93ab63, 0xc8c8d6, 0x7b48ba];
+
+pub fn classic_scheme(i: usize) -> &'static ClassicScheme {
+    &CLASSIC_SCHEMES[i % 4]
+}
 pub const MIST_ACCENTS: [u32; 4] = [0x5b63d6, 0x2f8f9d, 0xc2557a, 0x3f7d58];
 pub const AURORA_ACCENTS: [u32; 4] = [0x3ee0b4, 0x5aa8ff, 0xff7ab8, 0xb89cff];
 

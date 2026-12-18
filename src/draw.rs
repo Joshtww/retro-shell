@@ -384,7 +384,7 @@ impl App {
         let cell = R::new(x, y, cell_w, ip + 6.0 + 32.0 + 4.0);
         if hl > 0.0 {
             match t {
-                ThemeKind::Classic => dc.cv.fill_rr(cell, 3.0, hexa(0x316ac5, 0.55 * hl)),
+                ThemeKind::Classic => dc.cv.fill_rr(cell, 3.0, self.accent().with_a(0.55 * hl)),
                 ThemeKind::Calm | ThemeKind::Mist => dc.cv.fill_rr(cell, 10.0, hexa(pal(t).ink, 0.10 * hl)),
                 ThemeKind::Dusk | ThemeKind::Aurora => dc.cv.fill_rr(cell, 10.0, hexa(0xffffff, 0.12 * hl)),
             }
@@ -713,7 +713,8 @@ impl App {
         let tasks = self.tasks_on(dc.mon);
         let (lw, lh) = dc.logical();
         let fam = CLASSIC_FONT;
-        dc.cv.vgrad(R::new(0.0, 0.0, lw, lh), 0.0, &[(0.0, hex(0x3f8cf0)), (0.1, hex(0x245edb)), (0.5, hex(0x2257d5)), (1.0, hex(0x1a48b8))]);
+        let cs = classic_scheme(self.settings.accent_classic);
+        dc.cv.vgrad(R::new(0.0, 0.0, lw, lh), 0.0, &[(0.0, hex(cs.bar[0])), (0.1, hex(cs.bar[1])), (0.5, hex(cs.bar[2])), (1.0, hex(cs.bar[3]))]);
 
         // start button
         // glossy green pill: square on the left, round on the right; lighter
@@ -761,23 +762,23 @@ impl App {
         let iw = self.tray_width(&items, over, 22.0);
         let tray_w = 14.0 + iw + 18.0 + 10.0 + tw + 14.0;
         let tr = R::new(lw - tray_w, 0.0, tray_w, lh);
-        dc.cv.vgrad(tr, 0.0, &[(0.0, hex(0x18a0f0)), (0.1, hex(0x0f8ee0)), (1.0, hex(0x0b76cc))]);
-        dc.cv.line(tr.x + 0.5, 0.0, tr.x + 0.5, lh, hex(0x0a3f9c), 1.0);
-        self.draw_tray(dc, &items, over, tr.x + 8.0, lh / 2.0, 16.0, 22.0, hexa(0xffffff, 0.2), 3.0, hex(0xffffff));
+        dc.cv.vgrad(tr, 0.0, &[(0.0, hex(cs.tray[0])), (0.1, hex(cs.tray[1])), (1.0, hex(cs.tray[2]))]);
+        dc.cv.line(tr.x + 0.5, 0.0, tr.x + 0.5, lh, hex(cs.tray_edge), 1.0);
+        self.draw_tray(dc, &items, over, tr.x + 8.0, lh / 2.0, 16.0, 22.0, hexa(cs.fg, 0.2), 3.0, hex(cs.fg));
         let gr = R::new(tr.x + 10.0 + iw, (lh - 24.0) / 2.0, 24.0, 24.0);
         if dc.hov(&Hit::SettingsBtn) {
-            dc.cv.fill_rr(gr, 4.0, hexa(0xffffff, 0.2));
+            dc.cv.fill_rr(gr, 4.0, hexa(cs.fg, 0.2));
         }
-        glyph_gear(dc.cv, gr.x + 12.0, gr.y + 12.0, 7.0, hex(0xffffff));
+        glyph_gear(dc.cv, gr.x + 12.0, gr.y + 12.0, 7.0, hex(cs.fg));
         if self.update_available() {
             dc.cv.fill_circle(gr.right() - 3.0, gr.y + 4.0, 3.5, hex(0xff8c1a)); // update waiting
         }
         dc.hit(gr, Hit::SettingsBtn);
         let cr = R::new(tr.x + 38.0 + iw, 4.0, tw + 12.0, lh - 8.0);
         if dc.hov(&Hit::Clock) || self.cal_visible {
-            dc.cv.fill_rr(cr, 3.0, hexa(0xffffff, if self.cal_visible { 0.22 } else { 0.14 }));
+            dc.cv.fill_rr(cr, 3.0, hexa(cs.fg, if self.cal_visible { 0.22 } else { 0.14 }));
         }
-        dc.cv.text(&clock, R::new(tr.x + 42.0 + iw, 0.0, tw + 4.0, lh), &cf, hex(0xffffff), Align::Left);
+        dc.cv.text(&clock, R::new(tr.x + 42.0 + iw, 0.0, tw + 4.0, lh), &cf, hex(cs.fg), Align::Left);
         dc.hit(cr, Hit::Clock);
 
         // task buttons
@@ -789,13 +790,13 @@ impl App {
         self.task_shown.borrow_mut().insert(dc.mon, k);
         if let Some(mx) = more {
             let r = R::new(x0 + mx, (lh - 30.0) / 2.0, 24.0, 30.0);
-            let (a, b) = if dc.hov(&Hit::TaskMore(dc.mon)) { (0x6aaaf8, 0x3d7fea) } else { (0x4d95f2, 0x2f6fe0) };
+            let (a, b) = if dc.hov(&Hit::TaskMore(dc.mon)) { cs.btn_hov } else { cs.btn };
             dc.cv.vgrad(r, 3.0, &[(0.0, hex(a)), (1.0, hex(b))]);
-            dc.cv.stroke_rr(r, 3.0, hexa(0xffffff, 0.25), 1.0);
+            dc.cv.stroke_rr(r, 3.0, hexa(0xffffff, if cs.fg == 0xffffff { 0.25 } else { 0.7 }), 1.0);
             let (cx, cy) = (r.x + 12.0, r.y + 15.0);
             for dx in [-4.0, 1.0] {
-                dc.cv.line(cx + dx - 2.0, cy - 4.0, cx + dx + 2.0, cy, hex(0xffffff), 1.6);
-                dc.cv.line(cx + dx + 2.0, cy, cx + dx - 2.0, cy + 4.0, hex(0xffffff), 1.6);
+                dc.cv.line(cx + dx - 2.0, cy - 4.0, cx + dx + 2.0, cy, hex(cs.fg), 1.6);
+                dc.cv.line(cx + dx + 2.0, cy, cx + dx - 2.0, cy + 4.0, hex(cs.fg), 1.6);
             }
             dc.hit(r, Hit::TaskMore(dc.mon));
         }
@@ -808,17 +809,17 @@ impl App {
                 let active = self.is_fg(tk.hwnd);
                 let hov = dc.hov(&Hit::Task(tk.hwnd));
                 if active {
-                    dc.cv.fill_rr(r, 3.0, hex(0x1b4cb6));
+                    dc.cv.fill_rr(r, 3.0, hex(cs.btn_on.0));
                     dc.cv.fill_rr(R::new(r.x, r.y, r.w, 3.0), 1.5, hexa(0x000000, 0.25));
-                    dc.cv.stroke_rr(r, 3.0, hex(0x0f3a9c), 1.0);
+                    dc.cv.stroke_rr(r, 3.0, hex(cs.btn_on.1), 1.0);
                 } else {
-                    let (a, b) = if hov { (0x6aaaf8, 0x3d7fea) } else { (0x4d95f2, 0x2f6fe0) };
+                    let (a, b) = if hov { cs.btn_hov } else { cs.btn };
                     dc.cv.vgrad(r, 3.0, &[(0.0, hex(a)), (1.0, hex(b))]);
-                    dc.cv.stroke_rr(r, 3.0, hexa(0xffffff, 0.25), 1.0);
+                    dc.cv.stroke_rr(r, 3.0, hexa(0xffffff, if cs.fg == 0xffffff { 0.25 } else { 0.7 }), 1.0);
                 }
                 self.draw_task_icon(dc, tk.hwnd, R::new(r.x + 7.0, r.y + 7.0, 16.0, 16.0));
                 if bw > 50.0 {
-                    dc.cv.text(&tk.title, R::new(r.x + 29.0, r.y, r.w - 35.0, r.h), &cf, hex(0xffffff), Align::Left);
+                    dc.cv.text(&tk.title, R::new(r.x + 29.0, r.y, r.w - 35.0, r.h), &cf, hex(cs.fg), Align::Left);
                 }
                 dc.hit(r, Hit::Task(tk.hwnd));
             }
@@ -1156,13 +1157,14 @@ impl App {
     fn draw_start_classic(&self, dc: &mut Dc) {
         let (lw, lh) = launcher_size(ThemeKind::Classic);
         let fam = CLASSIC_FONT;
+        let cs = classic_scheme(self.settings.accent_classic);
         let f12 = Font::new(fam, 12.0, 400);
         let f12b = Font::new(fam, 12.0, 700);
-        dc.cv.clear(hex(0x1c50c4));
+        dc.cv.clear(hex(cs.menu));
         // header
         let hr = R::new(2.0, 2.0, lw - 4.0, 62.0);
-        dc.cv.vgrad(hr, 6.0, &[(0.0, hex(0x1f6ae0)), (0.6, hex(0x1556cc)), (1.0, hex(0x0f47b5))]);
-        dc.cv.fill(R::new(2.0, 56.0, lw - 4.0, 8.0), hex(0x0f47b5));
+        dc.cv.vgrad(hr, 6.0, &[(0.0, hex(cs.head[0])), (0.6, hex(cs.head[1])), (1.0, hex(cs.head[2]))]);
+        dc.cv.fill(R::new(2.0, 56.0, lw - 4.0, 8.0), hex(cs.head[2]));
         dc.cv.fill(R::new(2.0, 62.0, lw - 4.0, 2.0), hex(0xf0a23a));
         let av = R::new(12.0, 11.0, 44.0, 44.0);
         let pic = self.avatar_path().and_then(|p| icons::picture(p, dc.px(44.0) as u32, false));
@@ -1178,7 +1180,7 @@ impl App {
         dc.cv.stroke_rr(av, 4.0, hex(0xffffff), 2.0);
         dc.hit(av, Hit::Avatar);
         let uf = Font::new(fam, 16.0, 700);
-        dc.cv.text(&self.user, R::new(67.0, 3.0, 300.0, 62.0), &uf, hex(0x0a246a), Align::Left);
+        dc.cv.text(&self.user, R::new(67.0, 3.0, 300.0, 62.0), &uf, hex(cs.navy), Align::Left);
         dc.cv.text(&self.user, R::new(66.0, 2.0, 300.0, 62.0), &uf, hex(0xffffff), Align::Left);
 
         // body
@@ -1186,8 +1188,8 @@ impl App {
         let foot_y = lh - 2.0 - 44.0;
         let colw = (lw - 4.0) / 2.0;
         dc.cv.fill(R::new(2.0, body_y, colw, foot_y - body_y), hex(0xffffff));
-        dc.cv.fill(R::new(2.0 + colw, body_y, colw, foot_y - body_y), hex(0xd3e5fa));
-        dc.cv.fill(R::new(2.0 + colw, body_y, 1.0, foot_y - body_y), hex(0x95bdee));
+        dc.cv.fill(R::new(2.0 + colw, body_y, colw, foot_y - body_y), hex(cs.side));
+        dc.cv.fill(R::new(2.0 + colw, body_y, 1.0, foot_y - body_y), hex(cs.side_edge));
 
         // search box
         let sb = R::new(8.0, body_y + 8.0, colw - 12.0, 26.0);
@@ -1213,7 +1215,7 @@ impl App {
                 let h = Hit::Pin(p);
                 let hov = dc.hov(&h);
                 if hov {
-                    dc.cv.fill(r, hex(0x316ac5));
+                    dc.cv.fill(r, hex(cs.sel));
                 }
                 self.draw_prog_icon(dc, p, R::new(r.x + 6.0, r.y + 3.0, 28.0, 28.0));
                 let name = self.programs.get(p).map(|p| p.name.as_str()).unwrap_or("");
@@ -1229,7 +1231,7 @@ impl App {
             let ar = R::new(lx, sep_y + 4.0, lwid, 32.0);
             let hov = dc.hov(&Hit::AllPrograms);
             if hov {
-                dc.cv.fill(ar, hex(0x316ac5));
+                dc.cv.fill(ar, hex(cs.sel));
             }
             let tc = if hov { hex(0xffffff) } else { hex(0x000000) };
             dc.cv.text("All Programs", R::new(ar.x, ar.y, ar.w - 30.0, ar.h), &f12b, tc, Align::Center);
@@ -1251,7 +1253,7 @@ impl App {
                 let h = Hit::Prog(p);
                 let on = dc.hov(&h) || k == self.sel;
                 if on {
-                    dc.cv.fill(r, hex(0x316ac5));
+                    dc.cv.fill(r, hex(cs.sel));
                 }
                 self.draw_prog_icon(dc, p, R::new(r.x + 5.0, r.y + 3.0, 20.0, 20.0));
                 dc.cv.text(&self.programs[p].name, R::new(r.x + 32.0, r.y, r.w - 36.0, r.h), &f12, if on { hex(0xffffff) } else { hex(0x000000) }, Align::Left);
@@ -1265,7 +1267,7 @@ impl App {
                 let br = R::new(lx, foot_y - 30.0, lwid, 28.0);
                 let hov = dc.hov(&Hit::BackFromAll);
                 if hov {
-                    dc.cv.fill(br, hex(0x316ac5));
+                    dc.cv.fill(br, hex(cs.sel));
                 }
                 dc.cv.text("◂  Back", br.inset(2.0), &f12b, if hov { hex(0xffffff) } else { hex(0x000000) }, Align::Center);
                 dc.hit(br, Hit::BackFromAll);
@@ -1276,7 +1278,7 @@ impl App {
         let rx = 2.0 + colw + 4.0;
         let rw = colw - 8.0;
         let mut y = body_y + 8.0;
-        let navy = hex(0x0a246a);
+        let navy = hex(cs.navy);
         let places: [(&str, &'static str, u8); 4] = [
             ("My Documents", "shell:Personal", 0),
             ("My Pictures", "shell:My Pictures", 1),
@@ -1288,7 +1290,7 @@ impl App {
             let h = Hit::Place(target);
             let hov = dc.hov(&h);
             if hov {
-                dc.cv.fill(r, hex(0x316ac5));
+                dc.cv.fill(r, hex(cs.sel));
             }
             match g {
                 0 => glyph_folder(dc.cv, r.x + 5.0, r.y + 5.0, 24.0),
@@ -1300,7 +1302,7 @@ impl App {
             dc.hit(r, h);
             y += 34.0;
         }
-        dc.cv.fill(R::new(rx + 6.0, y + 4.0, rw - 12.0, 1.0), hex(0x95bdee));
+        dc.cv.fill(R::new(rx + 6.0, y + 4.0, rw - 12.0, 1.0), hex(cs.side_edge));
         y += 10.0;
         let items: [(&str, Hit, u32, u8); 3] = [
             ("Settings", Hit::SettingsBtn, 0x7aa7e0, 0),
@@ -1311,7 +1313,7 @@ impl App {
             let r = R::new(rx, y, rw, 34.0);
             let hov = dc.hov(&h);
             if hov {
-                dc.cv.fill(r, hex(0x316ac5));
+                dc.cv.fill(r, hex(cs.sel));
             }
             glyph_tile(dc.cv, r.x + 5.0, r.y + 5.0, 24.0, bg, g);
             dc.cv.text(name, R::new(r.x + 36.0, r.y, r.w - 40.0, r.h), &f12, if hov { hex(0xffffff) } else { navy }, Align::Left);
@@ -1321,7 +1323,7 @@ impl App {
 
         // footer
         let fr = R::new(2.0, foot_y, lw - 4.0, 44.0);
-        dc.cv.vgrad(fr, 0.0, &[(0.0, hex(0x1f6ae0)), (1.0, hex(0x1046b8))]);
+        dc.cv.vgrad(fr, 0.0, &[(0.0, hex(cs.foot[0])), (1.0, hex(cs.foot[1]))]);
         let ff = Font::new(fam, 12.0, 400);
         let exit_w = 34.0 + dc.cv.measure("Turn off", &ff) + 8.0;
         let log_w = 34.0 + dc.cv.measure("Log off", &ff) + 8.0;
@@ -1525,7 +1527,7 @@ impl App {
         let (lw, _lh) = dc.logical();
         let accent = self.accent();
         let (bg, fg, fg2, chip, chip_border, sel, sel_fg) = match t {
-            ThemeKind::Classic => (hex(0xece9d8), hex(0x000000), hex(0x444444), hex(0xffffff), hex(0x7f9db9), hex(0x316ac5), hex(0xffffff)),
+            ThemeKind::Classic => (hex(0xece9d8), hex(0x000000), hex(0x444444), hex(0xffffff), hex(0x7f9db9), accent, hex(0xffffff)),
             ThemeKind::Dusk => (hex(0x1d2337), hex(DUSK_TEXT), hex(DUSK_TEXT2), hexa(0xffffff, 0.06), hexa(0xffffff, 0.10), accent, hex(DUSK_GROUND)),
             _ => {
                 let p = pal(t);
@@ -1590,11 +1592,9 @@ impl App {
 
         dc.cv.text("ACCENT", R::new(24.0, y, 300.0, 18.0), &lf, fg2, Align::Left);
         match t {
-            ThemeKind::Classic => {
-                dc.cv.text("Accent colours apply to the other themes.", R::new(24.0, y + 24.0, lw - 48.0, 32.0), &cf, fg2, Align::Left);
-            }
             _ => {
                 let (list, cur) = match t {
+                    ThemeKind::Classic => (CLASSIC_ACCENTS, self.settings.accent_classic),
                     ThemeKind::Calm => (CALM_ACCENTS, self.settings.accent_calm),
                     ThemeKind::Mist => (MIST_ACCENTS, self.settings.accent_mist),
                     ThemeKind::Aurora => (AURORA_ACCENTS, self.settings.accent_aurora),
