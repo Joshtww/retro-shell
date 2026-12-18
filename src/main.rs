@@ -1,0 +1,80 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod draw;
+mod gfx;
+mod icons;
+mod programs;
+mod safety;
+mod settings;
+mod tasks;
+mod theme;
+
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+unsafe extern "system" fn ctrl_handler(_ctrl: u32) -> BOOL {
+    // Ctrl+C / Ctrl+Break / console close: restore before the process dies.
+    safety::restore_taskbar();
+    safety::log("console ctrl event: taskbar restored");
+    std::process::exit(0);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(|s| s.as_str()) {
+        Some("--restore") => {
+            safety::cli_restore();
+            return;
+        }
+        Some("--watchdog") => {
+            if let Some(pid) = args.get(2).and_then(|p| p.parse().ok()) {
+                safety::run_watchdog(pid);
+            }
+            return;
+        }
+        Some("--help") | Some("-h") => {
+            println!("retro-shell [--restore]\n  Ctrl+Win+T toggles shell / normal Windows.\n  --restore  bring the Windows taskbar back and exit.");
+            return;
+        }
+        _ => {}
+    }
+
+    // Single instance.
+    unsafe {
+        let m = CreateMutexW(None, true, safety::INSTANCE_MUTEX);
+        if m.is_err() || GetLastError() == ERROR_ALREADY_EXISTS {
+            MessageBoxW(None, w!("Retro Shell is already running.\nCtrl+Win+T toggles it."), w!("Retro Shell"), MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        std::mem::forget(m); // held for the life of the process
+    }
+
+    // A previous run died with the taskbar hidden: restore first.
+    if safety::taskbar_hidden_flag() {
+        safety::log("startup: stale hidden state found -> restoring first");
+        safety::restore_taskbar();
+    }
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        safety::restore_taskbar();
+        safety::log(&format!("PANIC: {info} -> taskbar restored"));
+        default_hook(info);
+    }));
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    safety::log("start");
+    safety::spawn_watchdog();
+
+    let code = std::panic::catch_unwind(app::run).unwrap_or(1);
+    safety::restore_taskbar();
+    std::process::exit(code);
+}

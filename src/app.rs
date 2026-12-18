@@ -1,0 +1,1278 @@
+//! Shell state, windows, message handling. Drawing lives in draw.rs.
+//!
+//! Re-entrancy rule: Win32 calls that can synchronously re-enter our window
+//! procedure (ShellExecute, SetWindowPos/ShowWindow/DestroyWindow on our windows,
+//! SHAppBarMessage, TrackPopupMenu, SetForegroundWindow...) are never made while
+//! the App is borrowed. Handlers return `Cmd`s that run after the borrow ends.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Shutdown::*;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::gfx::{Canvas, R};
+use crate::icons::{self, Icon};
+use crate::programs::{self, DesktopItem, Program};
+use crate::safety;
+use crate::settings::{self, IconSize, Settings, ThemeKind};
+use crate::tasks::{self, Task};
+
+pub const WM_APPBAR: u32 = WM_APP + 1;
+pub const WM_PROGRAMS: u32 = WM_APP + 2;
+pub const WM_REPAINT: u32 = WM_APP + 3;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const HOTKEY_TOGGLE: i32 = 1;
+const TIMER_CLOCK: usize = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    ClassicTaskbar,
+    CalmDock,
+    DuskTop,
+    DuskDock,
+}
+
+impl Role {
+    /// (edge, thickness in logical px)
+    fn spec(self) -> (u32, f32) {
+        match self {
+            Role::ClassicTaskbar => (ABE_BOTTOM, 40.0),
+            Role::CalmDock => (ABE_BOTTOM, 104.0),
+            Role::DuskTop => (ABE_TOP, 36.0),
+            Role::DuskDock => (ABE_LEFT, 96.0),
+        }
+    }
+}
+
+pub fn roles(t: ThemeKind) -> Vec<Role> {
+    match t {
+        ThemeKind::Classic => vec![Role::ClassicTaskbar],
+        ThemeKind::Calm => vec![Role::CalmDock],
+        ThemeKind::Dusk => vec![Role::DuskTop, Role::DuskDock],
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Controller,
+    Desktop,
+    Bar(Role),
+    Launcher,
+    Settings,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Hit {
+    Start,
+    Task(isize),
+    Pin(usize),
+    SettingsBtn,
+    DeskIcon(usize),
+    Background,
+    Prog(usize),
+    Recent(usize),
+    Place(&'static str),
+    AllPrograms,
+    BackFromAll,
+    Search,
+    ExitShell,
+    BackToWindows,
+    LogOff,
+    RunDialog,
+    SetTheme(ThemeKind),
+    SetScale(u32),
+    SetIcon(IconSize),
+    SetAccent(usize),
+    Autostart(bool),
+}
+
+pub struct Surf {
+    pub hwnd: HWND,
+    pub kind: Kind,
+    pub cv: Option<Canvas>,
+    pub hits: Vec<(R, Hit)>,
+    pub hover: Option<Hit>,
+    pub tracking: bool,
+}
+
+pub enum Cmd {
+    Launch(String, String),
+    TaskClick(isize),
+    TaskMenu(isize, i32, i32),
+    ShellMenu(i32, i32),
+    ToggleLauncher,
+    HideLauncher,
+    ShowSettings,
+    Relayout,
+    PlaceBars,
+    ToggleShell,
+    Exit,
+    LogOff,
+    RedrawAll,
+    Fullscreen(bool),
+}
+
+pub struct App {
+    pub settings: Settings,
+    pub scale: f32,
+    pub dpi: u32,
+    pub screen: (i32, i32),
+    pub ctrl: HWND,
+    pub desktop: HWND,
+    pub bars: Vec<(HWND, Role)>,
+    pub launcher: HWND,
+    pub settings_wnd: Option<HWND>,
+    pub surfs: HashMap<isize, Surf>,
+    pub shell_on: bool,
+    pub tasks: Vec<Task>,
+    pub task_icons: RefCell<HashMap<isize, Option<Rc<Icon>>>>,
+    pub last_fg: isize,
+    pub programs: Vec<Program>,
+    pub pins: Vec<usize>,
+    pub desk_items: Vec<DesktopItem>,
+    pub desk_sel: Option<usize>,
+    pub query: String,
+    pub results: Vec<usize>,
+    pub all_programs: bool,
+    pub sel: usize,
+    pub scroll: usize,
+    pub list_rows: Cell<usize>,
+    pub launcher_visible: bool,
+    pub launcher_hidden_at: Instant,
+    pub hooks: Vec<HWINEVENTHOOK>,
+    pub minute: u16,
+    pub user: String,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+static PROGRAMS: Mutex<Option<Vec<Program>>> = Mutex::new(None);
+
+fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
+    APP.with(|a| match a.try_borrow_mut() {
+        Ok(mut b) => b.as_mut().map(f),
+        Err(_) => None,
+    })
+}
+
+fn hw(h: isize) -> HWND {
+    HWND(h as *mut _)
+}
+fn key(h: HWND) -> isize {
+    h.0 as isize
+}
+
+fn loword(v: isize) -> i32 {
+    (v & 0xffff) as i16 as i32
+}
+fn hiword(v: isize) -> i32 {
+    ((v >> 16) & 0xffff) as i16 as i32
+}
+
+// ---------------------------------------------------------------------------
+// window creation
+
+fn register_class(name: PCWSTR, dbl: bool) {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: if dbl { CS_DBLCLKS } else { WNDCLASS_STYLES(0) },
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: name,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    }
+}
+
+fn create(class: PCWSTR, title: PCWSTR, ex: WINDOW_EX_STYLE, style: WINDOW_STYLE, r: (i32, i32, i32, i32)) -> HWND {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        CreateWindowExW(ex, class, title, style, r.0, r.1, r.2, r.3, None, None, Some(hinst.into()), None)
+            .unwrap_or_default()
+    }
+}
+
+fn round_corners(h: HWND) {
+    unsafe {
+        let pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const _,
+            std::mem::size_of_val(&pref) as u32,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// appbar helpers (always called outside the App borrow)
+
+fn appbar_new(h: HWND) {
+    unsafe {
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: h,
+            uCallbackMessage: WM_APPBAR,
+            ..Default::default()
+        };
+        SHAppBarMessage(ABM_NEW, &mut abd);
+    }
+}
+
+fn appbar_remove(h: HWND) {
+    unsafe {
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: h,
+            ..Default::default()
+        };
+        SHAppBarMessage(ABM_REMOVE, &mut abd);
+    }
+}
+
+fn appbar_place(h: HWND, edge: u32, px: i32, screen: (i32, i32)) {
+    unsafe {
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: h,
+            uEdge: edge,
+            rc: RECT { left: 0, top: 0, right: screen.0, bottom: screen.1 },
+            ..Default::default()
+        };
+        let fix = |rc: &mut RECT| match edge {
+            ABE_BOTTOM => rc.top = rc.bottom - px,
+            ABE_TOP => rc.bottom = rc.top + px,
+            ABE_LEFT => rc.right = rc.left + px,
+            _ => rc.left = rc.right - px,
+        };
+        fix(&mut abd.rc);
+        SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+        fix(&mut abd.rc);
+        SHAppBarMessage(ABM_SETPOS, &mut abd);
+        let rc = abd.rc;
+        let _ = SetWindowPos(
+            h,
+            Some(HWND_TOPMOST),
+            rc.left,
+            rc.top,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Our desktop window sits directly above Explorer's desktop (Progman).
+fn desktop_insert_after(me: HWND) -> HWND {
+    unsafe {
+        let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) else { return HWND_BOTTOM };
+        let mut prev = GetWindow(progman, GW_HWNDPREV).unwrap_or_default();
+        for _ in 0..64 {
+            if prev.is_invalid() {
+                return HWND_TOP;
+            }
+            let mut cls = [0u16; 32];
+            let n = GetClassNameW(prev, &mut cls);
+            let c = String::from_utf16_lossy(&cls[..n as usize]);
+            if prev == me || c == "WorkerW" {
+                prev = GetWindow(prev, GW_HWNDPREV).unwrap_or_default();
+                continue;
+            }
+            break;
+        }
+        if prev.is_invalid() {
+            return HWND_TOP;
+        }
+        let ex = GetWindowLongPtrW(prev, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOPMOST.0 != 0 {
+            return HWND_NOTOPMOST;
+        }
+        prev
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+pub fn run() -> i32 {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    register_class(w!("RetroShellCtrl"), false);
+    register_class(w!("RetroShellDesktop"), true);
+    register_class(w!("RetroShellBar"), false);
+    register_class(w!("RetroShellLauncher"), false);
+    register_class(w!("RetroShellSettings"), false);
+
+    let settings = Settings::load();
+    let dpi = unsafe { GetDpiForSystem() };
+    let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let scale = settings.effective_scale(dpi);
+
+    let ctrl = create(w!("RetroShellCtrl"), w!("Retro Shell"), WS_EX_TOOLWINDOW, WS_POPUP, (0, 0, 0, 0));
+    let desktop = create(
+        w!("RetroShellDesktop"),
+        w!("Retro Shell Desktop"),
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_POPUP,
+        (0, 0, screen.0, screen.1),
+    );
+    let launcher = create(
+        w!("RetroShellLauncher"),
+        w!("Retro Shell Launcher"),
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        WS_POPUP,
+        (0, 0, 100, 100),
+    );
+    round_corners(launcher);
+    tasks::NOTIFY_HWND.store(key(ctrl), std::sync::atomic::Ordering::Relaxed);
+
+    let mut surfs = HashMap::new();
+    for (h, k) in [(ctrl, Kind::Controller), (desktop, Kind::Desktop), (launcher, Kind::Launcher)] {
+        surfs.insert(key(h), Surf { hwnd: h, kind: k, cv: None, hits: vec![], hover: None, tracking: false });
+    }
+
+    let st = unsafe { GetLocalTime() };
+    let app = App {
+        settings,
+        scale,
+        dpi,
+        screen,
+        ctrl,
+        desktop,
+        bars: vec![],
+        launcher,
+        settings_wnd: None,
+        surfs,
+        shell_on: false,
+        tasks: vec![],
+        task_icons: RefCell::new(HashMap::new()),
+        last_fg: 0,
+        programs: vec![],
+        pins: vec![],
+        desk_items: programs::desktop_items(),
+        desk_sel: None,
+        query: String::new(),
+        results: vec![],
+        all_programs: false,
+        sel: 0,
+        scroll: 0,
+        list_rows: Cell::new(10),
+        launcher_visible: false,
+        launcher_hidden_at: Instant::now(),
+        hooks: tasks::install_hooks(),
+        minute: st.wMinute,
+        user: std::env::var("USERNAME").unwrap_or_else(|_| "User".into()),
+    };
+    APP.with(|a| *a.borrow_mut() = Some(app));
+
+    // Program scan in the background.
+    {
+        let ctrl_i = key(ctrl);
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            let p = programs::scan();
+            safety::log(&format!("programs scanned: {}", p.len()));
+            *PROGRAMS.lock().unwrap() = Some(p);
+            unsafe {
+                let _ = PostMessageW(Some(hw(ctrl_i)), WM_PROGRAMS, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    unsafe {
+        if RegisterHotKey(Some(ctrl), HOTKEY_TOGGLE, MOD_CONTROL | MOD_WIN | MOD_NOREPEAT, 'T' as u32).is_err() {
+            safety::log("RegisterHotKey Ctrl+Win+T failed");
+        }
+        SetTimer(Some(ctrl), TIMER_CLOCK, 1000, None);
+    }
+
+    run_cmds(vec![Cmd::Relayout, Cmd::ToggleShell]);
+    with_app(|a| a.refresh_tasks());
+
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    shutdown();
+    0
+}
+
+/// Leave shell mode and tear down (normal exit path).
+fn shutdown() {
+    let (bars, hooks) = with_app(|a| {
+        (a.bars.iter().map(|b| b.0).collect::<Vec<_>>(), std::mem::take(&mut a.hooks))
+    })
+    .unwrap_or_default();
+    tasks::remove_hooks(&hooks);
+    for b in bars {
+        appbar_remove(b);
+    }
+    safety::restore_taskbar();
+    safety::log("normal exit: taskbar restored");
+}
+
+// ---------------------------------------------------------------------------
+// command execution (outside the borrow)
+
+fn run_cmds(cmds: Vec<Cmd>) {
+    for c in cmds {
+        run_cmd(c);
+    }
+}
+
+fn redraw_all() {
+    let hs = with_app(|a| a.surfs.keys().copied().collect::<Vec<_>>()).unwrap_or_default();
+    for h in hs {
+        unsafe {
+            let _ = InvalidateRect(Some(hw(h)), None, false);
+        }
+    }
+}
+
+fn run_cmd(c: Cmd) {
+    match c {
+        Cmd::RedrawAll => redraw_all(),
+        Cmd::Launch(target, name) => {
+            run_cmd(Cmd::HideLauncher);
+            let ok = programs::launch(&target);
+            safety::log(&format!("launch {target} -> {ok}"));
+            if ok {
+                with_app(|a| {
+                    a.settings.push_recent(&target, &name);
+                    a.settings.save();
+                });
+            }
+        }
+        Cmd::TaskClick(h) => {
+            let fg = with_app(|a| a.last_fg).unwrap_or(0);
+            tasks::click(h, fg);
+            with_app(|a| a.refresh_tasks());
+        }
+        Cmd::TaskMenu(h, x, y) => task_menu(h, x, y),
+        Cmd::ShellMenu(x, y) => shell_menu(x, y),
+        Cmd::ToggleLauncher => {
+            let (vis, recently) = with_app(|a| (a.launcher_visible, a.launcher_hidden_at.elapsed().as_millis() < 250))
+                .unwrap_or((false, false));
+            if vis {
+                run_cmd(Cmd::HideLauncher);
+            } else if !recently {
+                show_launcher();
+            }
+        }
+        Cmd::HideLauncher => {
+            let h = with_app(|a| {
+                let was = a.launcher_visible;
+                a.launcher_visible = false;
+                if was {
+                    a.launcher_hidden_at = Instant::now();
+                }
+                (a.launcher, was)
+            });
+            if let Some((h, true)) = h {
+                unsafe {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
+                redraw_bars();
+            }
+        }
+        Cmd::ShowSettings => show_settings(),
+        Cmd::Relayout => relayout(),
+        Cmd::PlaceBars => place_bars(),
+        Cmd::ToggleShell => toggle_shell(),
+        Cmd::Exit => unsafe {
+            run_cmd(Cmd::HideLauncher);
+            PostQuitMessage(0);
+        },
+        Cmd::LogOff => unsafe {
+            let r = MessageBoxW(
+                None,
+                w!("Sign out of Windows now?"),
+                w!("Retro Shell"),
+                MB_YESNO | MB_ICONQUESTION | MB_TOPMOST,
+            );
+            if r == IDYES {
+                safety::restore_taskbar();
+                let _ = ExitWindowsEx(EWX_LOGOFF, SHUTDOWN_REASON(0));
+            }
+        },
+        Cmd::Fullscreen(on) => {
+            let bars = with_app(|a| a.bars.clone()).unwrap_or_default();
+            for (b, _) in bars {
+                unsafe {
+                    let _ = SetWindowPos(
+                        b,
+                        Some(if on { HWND_BOTTOM } else { HWND_TOPMOST }),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn redraw_bars() {
+    let hs = with_app(|a| a.bars.iter().map(|b| b.0).collect::<Vec<_>>()).unwrap_or_default();
+    for h in hs {
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+    }
+}
+
+fn relayout() {
+    // 1. compute + detach old bars
+    let Some((old, new_roles, scale, screen, desktop, shell_on, settings_wnd)) = with_app(|a| {
+        a.scale = a.settings.effective_scale(a.dpi);
+        a.screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        let old: Vec<HWND> = a.bars.drain(..).map(|b| b.0).collect();
+        for h in &old {
+            a.surfs.remove(&key(*h));
+        }
+        for s in a.surfs.values_mut() {
+            s.cv = None; // fonts/scale may change
+            s.hits.clear();
+        }
+        (old, roles(a.settings.theme), a.scale, a.screen, a.desktop, a.shell_on, a.settings_wnd)
+    }) else {
+        return;
+    };
+    run_cmd(Cmd::HideLauncher);
+    for h in old {
+        appbar_remove(h);
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+    // 2. create new bars (hidden)
+    let mut created = Vec::new();
+    for r in new_roles {
+        let h = create(
+            w!("RetroShellBar"),
+            w!("Retro Shell Bar"),
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            WS_POPUP,
+            (0, 0, 10, 10),
+        );
+        created.push((h, r));
+    }
+    with_app(|a| {
+        for (h, r) in &created {
+            a.bars.push((*h, *r));
+            a.surfs.insert(key(*h), Surf { hwnd: *h, kind: Kind::Bar(*r), cv: None, hits: vec![], hover: None, tracking: false });
+        }
+    });
+    unsafe {
+        let _ = SetWindowPos(
+            desktop,
+            Some(desktop_insert_after(desktop)),
+            0,
+            0,
+            screen.0,
+            screen.1,
+            SWP_NOACTIVATE,
+        );
+        if let Some(sw) = settings_wnd {
+            let (w, h) = settings_size(scale);
+            let _ = SetWindowPos(sw, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    if shell_on {
+        place_bars();
+        for (h, _) in &created {
+            unsafe {
+                let _ = ShowWindow(*h, SW_SHOWNA);
+            }
+        }
+    }
+    redraw_all();
+}
+
+fn place_bars() {
+    let Some((bars, scale, screen, on)) = with_app(|a| (a.bars.clone(), a.scale, a.screen, a.shell_on)) else { return };
+    if !on {
+        return;
+    }
+    for (h, r) in bars {
+        let (edge, th) = r.spec();
+        appbar_new(h);
+        appbar_place(h, edge, (th * scale).round() as i32, screen);
+    }
+}
+
+fn toggle_shell() {
+    let Some((on, bars, desktop)) = with_app(|a| (a.shell_on, a.bars.clone(), a.desktop)) else { return };
+    if on {
+        run_cmd(Cmd::HideLauncher);
+        unsafe {
+            for (b, _) in &bars {
+                let _ = ShowWindow(*b, SW_HIDE);
+                appbar_remove(*b);
+            }
+            let _ = ShowWindow(desktop, SW_HIDE);
+        }
+        safety::restore_taskbar();
+        with_app(|a| a.shell_on = false);
+        safety::log("shell OFF (normal Windows)");
+    } else {
+        safety::hide_taskbar();
+        with_app(|a| a.shell_on = true);
+        place_bars();
+        unsafe {
+            let _ = SetWindowPos(desktop, Some(desktop_insert_after(desktop)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = ShowWindow(desktop, SW_SHOWNA);
+            for (b, _) in &bars {
+                let _ = ShowWindow(*b, SW_SHOWNA);
+            }
+        }
+        safety::log("shell ON");
+    }
+    redraw_all();
+}
+
+pub fn launcher_size(t: ThemeKind) -> (f32, f32) {
+    match t {
+        ThemeKind::Classic => (420.0, 470.0),
+        ThemeKind::Calm => (500.0, 548.0),
+        ThemeKind::Dusk => (440.0, 520.0),
+    }
+}
+
+fn show_launcher() {
+    let Some((h, rect)) = with_app(|a| {
+        a.query.clear();
+        a.all_programs = false;
+        a.sel = 0;
+        a.scroll = 0;
+        a.update_results();
+        a.launcher_visible = true;
+        let s = a.scale;
+        let (lw, lh) = launcher_size(a.settings.theme);
+        let (w, h) = ((lw * s).round() as i32, (lh * s).round() as i32);
+        let (sw, sh) = a.screen;
+        let r = match a.settings.theme {
+            ThemeKind::Classic => (0, sh - (40.0 * s).round() as i32 - h, w, h),
+            ThemeKind::Calm => ((sw - w) / 2, sh - (100.0 * s).round() as i32 - h, w, h),
+            ThemeKind::Dusk => ((96.0 * s).round() as i32, ((150.0 * s).round() as i32).min(sh - h - 10), w, h),
+        };
+        (a.launcher, r)
+    }) else {
+        return;
+    };
+    unsafe {
+        let _ = SetWindowPos(h, Some(HWND_TOPMOST), rect.0, rect.1, rect.2, rect.3, SWP_SHOWWINDOW);
+        let _ = SetForegroundWindow(h);
+        let _ = SetFocus(Some(h));
+        let _ = InvalidateRect(Some(h), None, false);
+    }
+    redraw_bars();
+}
+
+fn settings_size(scale: f32) -> (i32, i32) {
+    let (cw, ch) = ((500.0 * scale).round() as i32, (480.0 * scale).round() as i32);
+    let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
+    unsafe {
+        let _ = AdjustWindowRectEx(&mut rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, false, WINDOW_EX_STYLE(0));
+    }
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
+fn show_settings() {
+    run_cmd(Cmd::HideLauncher);
+    let Some((existing, scale, screen)) = with_app(|a| (a.settings_wnd, a.scale, a.screen)) else { return };
+    if let Some(h) = existing {
+        tasks::activate(key(h));
+        return;
+    }
+    let (w, h) = settings_size(scale);
+    let hwnd = create(
+        w!("RetroShellSettings"),
+        w!("Retro Shell Settings"),
+        WINDOW_EX_STYLE(0),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        ((screen.0 - w) / 2, (screen.1 - h) / 2, w, h),
+    );
+    with_app(|a| {
+        a.settings_wnd = Some(hwnd);
+        a.surfs.insert(key(hwnd), Surf { hwnd, kind: Kind::Settings, cv: None, hits: vec![], hover: None, tracking: false });
+    });
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn popup(items: &[(u32, &str)], x: i32, y: i32) -> u32 {
+    let Some(owner) = with_app(|a| a.ctrl) else { return 0 };
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return 0 };
+        for (id, text) in items {
+            if *id == 0 {
+                let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            } else {
+                let t = wide(text);
+                let _ = AppendMenuW(m, MF_STRING, *id as usize, PCWSTR(t.as_ptr()));
+            }
+        }
+        let _ = SetForegroundWindow(owner);
+        let r = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, x, y, None, owner, None);
+        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(m);
+        r.0 as u32
+    }
+}
+
+fn task_menu(h: isize, x: i32, y: i32) {
+    let min = tasks::is_minimized(h);
+    let items = [(1, if min { "Restore" } else { "Minimize" }), (0, ""), (2, "Close window")];
+    match popup(&items, x, y) {
+        1 => {
+            if min {
+                tasks::activate(h)
+            } else {
+                tasks::minimize(h)
+            }
+        }
+        2 => tasks::close(h),
+        _ => {}
+    }
+}
+
+fn shell_menu(x: i32, y: i32) {
+    let items = [
+        (1, "Retro Shell settings…"),
+        (2, "Refresh desktop"),
+        (0, ""),
+        (3, "Back to Windows (Ctrl+Win+T)"),
+        (4, "Exit Retro Shell"),
+    ];
+    match popup(&items, x, y) {
+        1 => run_cmd(Cmd::ShowSettings),
+        2 => {
+            with_app(|a| a.desk_items = programs::desktop_items());
+            redraw_all();
+        }
+        3 => run_cmd(Cmd::ToggleShell),
+        4 => run_cmd(Cmd::Exit),
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+impl App {
+    pub fn accent(&self) -> crate::gfx::C {
+        use crate::theme::*;
+        match self.settings.theme {
+            ThemeKind::Classic => crate::gfx::hex(0x316ac5),
+            ThemeKind::Calm => crate::gfx::hex(CALM_ACCENTS[self.settings.accent_calm % 4]),
+            ThemeKind::Dusk => crate::gfx::hex(DUSK_ACCENTS[self.settings.accent_dusk % 4]),
+        }
+    }
+
+    pub fn update_results(&mut self) {
+        self.results = if self.query.trim().is_empty() && !self.all_programs {
+            vec![]
+        } else {
+            programs::search(&self.programs, &self.query)
+        };
+        self.sel = 0;
+        self.scroll = 0;
+    }
+
+    pub fn list_mode(&self) -> bool {
+        !self.query.trim().is_empty() || self.all_programs
+    }
+
+    pub fn refresh_tasks(&mut self) {
+        let changed = tasks::refresh(&mut self.tasks);
+        let fg = tasks::foreground();
+        let mut fg_changed = false;
+        if self.tasks.iter().any(|t| t.hwnd == fg) && fg != self.last_fg {
+            self.last_fg = fg;
+            fg_changed = true;
+        } else if !self.tasks.iter().any(|t| t.hwnd == self.last_fg) && self.last_fg != 0 {
+            self.last_fg = 0;
+            fg_changed = true;
+        }
+        let live: Vec<isize> = self.tasks.iter().map(|t| t.hwnd).collect();
+        self.task_icons.borrow_mut().retain(|k, _| live.contains(k));
+        if changed || fg_changed {
+            for (b, _) in &self.bars {
+                unsafe {
+                    let _ = InvalidateRect(Some(*b), None, false);
+                }
+            }
+        }
+    }
+
+    pub fn task_icon(&self, h: isize) -> Option<Rc<Icon>> {
+        if let Some(v) = self.task_icons.borrow().get(&h) {
+            return v.clone();
+        }
+        let ic = icons::for_window(hw(h), if self.scale > 1.2 { 48 } else { 32 });
+        self.task_icons.borrow_mut().insert(h, ic.clone());
+        ic
+    }
+
+    pub fn is_fg(&self, h: isize) -> bool {
+        h == self.last_fg && !tasks::is_minimized(h)
+    }
+
+    fn paint(&mut self, h: isize) {
+        let Some(mut s) = self.surfs.remove(&h) else { return };
+        if s.cv.is_none() {
+            s.cv = Canvas::new(s.hwnd);
+        }
+        let mut ok = true;
+        if let Some(cv) = s.cv.as_mut() {
+            cv.begin();
+            let mut dc = crate::draw::Dc { cv, hits: Vec::new(), hover: s.hover.clone(), scale: self.scale };
+            match s.kind {
+                Kind::Desktop => self.draw_desktop(&mut dc),
+                Kind::Bar(r) => self.draw_bar(&mut dc, r, s.hwnd),
+                Kind::Launcher => self.draw_launcher(&mut dc),
+                Kind::Settings => self.draw_settings(&mut dc),
+                Kind::Controller => {}
+            }
+            let hits = std::mem::take(&mut dc.hits);
+            drop(dc);
+            ok = cv.end();
+            s.hits = hits;
+        }
+        if !ok {
+            s.cv = None;
+            unsafe {
+                let _ = InvalidateRect(Some(s.hwnd), None, false);
+            }
+        }
+        self.surfs.insert(h, s);
+    }
+
+    fn hit_at(&self, h: isize, x: i32, y: i32) -> Option<Hit> {
+        let s = self.surfs.get(&h)?;
+        let (lx, ly) = (x as f32 / self.scale, y as f32 / self.scale);
+        s.hits.iter().rev().find(|(r, _)| r.contains(lx, ly)).map(|(_, h)| h.clone())
+    }
+
+    fn set_hover(&mut self, h: isize, hit: Option<Hit>) {
+        if let Some(s) = self.surfs.get_mut(&h) {
+            if !s.tracking {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: s.hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                s.tracking = true;
+            }
+            if s.hover != hit {
+                s.hover = hit;
+                unsafe {
+                    let _ = InvalidateRect(Some(s.hwnd), None, false);
+                }
+            }
+        }
+    }
+
+    fn kind(&self, h: isize) -> Option<Kind> {
+        self.surfs.get(&h).map(|s| s.kind)
+    }
+
+    fn screen_pt(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
+        let mut p = POINT { x, y };
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut p);
+        }
+        (p.x, p.y)
+    }
+
+    fn launch_prog(&self, i: usize) -> Vec<Cmd> {
+        match self.programs.get(i) {
+            Some(p) => vec![Cmd::Launch(p.target.clone(), p.name.clone())],
+            None => vec![],
+        }
+    }
+
+    fn click(&mut self, hwnd: HWND, hit: Hit, right: bool, x: i32, y: i32) -> Vec<Cmd> {
+        let kind = self.kind(key(hwnd));
+        let (sx, sy) = Self::screen_pt(hwnd, x, y);
+        let mut cmds = Vec::new();
+        if kind != Some(Kind::Launcher) && hit != Hit::Start {
+            cmds.push(Cmd::HideLauncher);
+        }
+        if right {
+            match hit {
+                Hit::Task(h) => cmds.push(Cmd::TaskMenu(h, sx, sy)),
+                Hit::Start | Hit::Background | Hit::SettingsBtn => cmds.push(Cmd::ShellMenu(sx, sy)),
+                _ => {}
+            }
+            return cmds;
+        }
+        match hit {
+            Hit::Start => cmds.push(Cmd::ToggleLauncher),
+            Hit::Task(h) => cmds.push(Cmd::TaskClick(h)),
+            Hit::Pin(i) | Hit::Prog(i) => cmds.extend(self.launch_prog(i)),
+            Hit::Recent(i) => {
+                if let Some(r) = self.settings.recent.get(i) {
+                    cmds.push(Cmd::Launch(r.target.clone(), r.name.clone()));
+                }
+            }
+            Hit::Place(t) => cmds.push(Cmd::Launch(t.to_string(), String::new())),
+            Hit::SettingsBtn => cmds.push(Cmd::ShowSettings),
+            Hit::DeskIcon(i) => {
+                self.desk_sel = Some(i);
+                cmds.push(Cmd::RedrawAll);
+            }
+            Hit::Background => {
+                if self.desk_sel.take().is_some() {
+                    cmds.push(Cmd::RedrawAll);
+                }
+            }
+            Hit::AllPrograms => {
+                self.all_programs = true;
+                self.update_results();
+                cmds.push(Cmd::RedrawAll);
+            }
+            Hit::BackFromAll => {
+                self.all_programs = false;
+                self.update_results();
+                cmds.push(Cmd::RedrawAll);
+            }
+            Hit::Search => {}
+            Hit::ExitShell => cmds.push(Cmd::Exit),
+            Hit::BackToWindows => {
+                cmds.push(Cmd::HideLauncher);
+                cmds.push(Cmd::ToggleShell);
+            }
+            Hit::LogOff => {
+                cmds.push(Cmd::HideLauncher);
+                cmds.push(Cmd::LogOff);
+            }
+            Hit::RunDialog => cmds.push(Cmd::Launch("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}".into(), String::new())),
+            Hit::SetTheme(t) => {
+                if self.settings.theme != t {
+                    self.settings.theme = t;
+                    self.settings.save();
+                    cmds.push(Cmd::Relayout);
+                }
+            }
+            Hit::SetScale(v) => {
+                self.settings.scale = v;
+                self.settings.save();
+                cmds.push(Cmd::Relayout);
+            }
+            Hit::SetIcon(v) => {
+                self.settings.icon_size = v;
+                self.settings.save();
+                cmds.push(Cmd::RedrawAll);
+            }
+            Hit::SetAccent(i) => {
+                match self.settings.theme {
+                    ThemeKind::Calm => self.settings.accent_calm = i,
+                    ThemeKind::Dusk => self.settings.accent_dusk = i,
+                    ThemeKind::Classic => {}
+                }
+                self.settings.save();
+                cmds.push(Cmd::RedrawAll);
+            }
+            Hit::Autostart(on) => {
+                self.settings.start_with_windows = on;
+                self.settings.save();
+                settings::apply_autostart(on);
+                cmds.push(Cmd::RedrawAll);
+            }
+        }
+        cmds
+    }
+
+    fn launcher_key(&mut self, vk: u16) -> Vec<Cmd> {
+        let n = self.results.len();
+        let rows = self.list_rows.get().max(1);
+        match VIRTUAL_KEY(vk) {
+            VK_ESCAPE => {
+                if self.all_programs && self.query.is_empty() {
+                    self.all_programs = false;
+                    self.update_results();
+                    return vec![Cmd::RedrawAll];
+                }
+                return vec![Cmd::HideLauncher];
+            }
+            VK_DOWN if n > 0 => {
+                self.sel = (self.sel + 1).min(n - 1);
+            }
+            VK_UP => {
+                self.sel = self.sel.saturating_sub(1);
+            }
+            VK_RETURN => {
+                if let Some(i) = self.results.get(self.sel).copied() {
+                    return self.launch_prog(i);
+                }
+                return vec![];
+            }
+            _ => return vec![],
+        }
+        if self.sel < self.scroll {
+            self.scroll = self.sel;
+        } else if self.sel >= self.scroll + rows {
+            self.scroll = self.sel + 1 - rows;
+        }
+        vec![Cmd::RedrawAll]
+    }
+
+    fn launcher_char(&mut self, ch: u32) -> Vec<Cmd> {
+        match ch {
+            8 => {
+                self.query.pop();
+            }
+            0..=31 | 127 => return vec![],
+            c => {
+                if let Some(c) = char::from_u32(c) {
+                    self.query.push(c);
+                }
+            }
+        }
+        self.update_results();
+        vec![Cmd::RedrawAll]
+    }
+
+    /// Handle a message for one of our windows. Returns (result, commands).
+    fn handle(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, Vec<Cmd>) {
+        let h = key(hwnd);
+        let Some(kind) = self.kind(h) else { return (None, vec![]) };
+        let x = loword(lp.0);
+        let y = hiword(lp.0);
+        match msg {
+            WM_PAINT => {
+                self.paint(h);
+                unsafe {
+                    let _ = ValidateRect(Some(hwnd), None);
+                }
+                (Some(LRESULT(0)), vec![])
+            }
+            WM_TIMER if kind == Kind::Controller => {
+                let id = wp.0;
+                if id == tasks::TIMER_TASKS {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), id);
+                    }
+                    self.refresh_tasks();
+                } else if id == TIMER_CLOCK {
+                    let st = unsafe { GetLocalTime() };
+                    if self.shell_on {
+                        safety::enforce_hidden();
+                    }
+                    if st.wSecond % 3 == 0 {
+                        self.refresh_tasks();
+                    }
+                    if st.wMinute != self.minute {
+                        self.minute = st.wMinute;
+                        return (Some(LRESULT(0)), vec![Cmd::RedrawAll]);
+                    }
+                }
+                (Some(LRESULT(0)), vec![])
+            }
+            WM_HOTKEY if kind == Kind::Controller => (Some(LRESULT(0)), vec![Cmd::ToggleShell]),
+            WM_PROGRAMS => {
+                if let Some(p) = PROGRAMS.lock().unwrap().take() {
+                    self.pins = programs::default_pins(&p);
+                    self.programs = p;
+                    self.update_results();
+                }
+                (Some(LRESULT(0)), vec![Cmd::RedrawAll])
+            }
+            WM_DISPLAYCHANGE if kind == Kind::Controller => (Some(LRESULT(0)), vec![Cmd::Relayout]),
+            WM_APPBAR => {
+                match wp.0 as u32 {
+                    ABN_POSCHANGED => return (Some(LRESULT(0)), vec![Cmd::PlaceBars]),
+                    ABN_FULLSCREENAPP => return (Some(LRESULT(0)), vec![Cmd::Fullscreen(lp.0 != 0)]),
+                    _ => {}
+                }
+                (Some(LRESULT(0)), vec![])
+            }
+            WM_MOUSEMOVE => {
+                let hit = self.hit_at(h, x, y);
+                self.set_hover(h, hit);
+                (Some(LRESULT(0)), vec![])
+            }
+            WM_MOUSELEAVE => {
+                if let Some(s) = self.surfs.get_mut(&h) {
+                    s.tracking = false;
+                }
+                self.set_hover(h, None);
+                if let Some(s) = self.surfs.get_mut(&h) {
+                    s.tracking = false;
+                }
+                (Some(LRESULT(0)), vec![])
+            }
+            WM_LBUTTONDOWN => {
+                let hit = self.hit_at(h, x, y);
+                let cmds = match hit {
+                    Some(Hit::Start) => vec![Cmd::ToggleLauncher],
+                    Some(Hit::DeskIcon(i)) => {
+                        self.desk_sel = Some(i);
+                        vec![Cmd::HideLauncher, Cmd::RedrawAll]
+                    }
+                    Some(Hit::Background) | None if kind == Kind::Desktop => {
+                        self.desk_sel = None;
+                        vec![Cmd::HideLauncher, Cmd::RedrawAll]
+                    }
+                    _ => vec![],
+                };
+                (Some(LRESULT(0)), cmds)
+            }
+            WM_LBUTTONUP => {
+                let cmds = match self.hit_at(h, x, y) {
+                    Some(Hit::Start) | Some(Hit::DeskIcon(_)) | Some(Hit::Background) | None => vec![],
+                    Some(hit) => self.click(hwnd, hit, false, x, y),
+                };
+                (Some(LRESULT(0)), cmds)
+            }
+            WM_LBUTTONDBLCLK if kind == Kind::Desktop => {
+                let cmds = match self.hit_at(h, x, y) {
+                    Some(Hit::DeskIcon(i)) => match self.desk_items.get(i) {
+                        Some(d) => vec![Cmd::Launch(d.target.clone(), d.name.clone())],
+                        None => vec![],
+                    },
+                    _ => vec![],
+                };
+                (Some(LRESULT(0)), cmds)
+            }
+            WM_RBUTTONUP => {
+                let hit = self.hit_at(h, x, y).unwrap_or(Hit::Background);
+                let hit = if kind == Kind::Desktop && matches!(hit, Hit::DeskIcon(_)) { Hit::Background } else { hit };
+                if kind == Kind::Launcher || kind == Kind::Settings {
+                    return (Some(LRESULT(0)), vec![]);
+                }
+                (Some(LRESULT(0)), self.click(hwnd, hit, true, x, y))
+            }
+            WM_MOUSEWHEEL if kind == Kind::Launcher => {
+                let delta = hiword(wp.0 as isize);
+                let n = self.results.len();
+                let rows = self.list_rows.get();
+                if delta < 0 {
+                    self.scroll = (self.scroll + 3).min(n.saturating_sub(rows));
+                } else {
+                    self.scroll = self.scroll.saturating_sub(3);
+                }
+                (Some(LRESULT(0)), vec![Cmd::RedrawAll])
+            }
+            WM_KEYDOWN if kind == Kind::Launcher => (Some(LRESULT(0)), self.launcher_key(wp.0 as u16)),
+            WM_CHAR if kind == Kind::Launcher => (Some(LRESULT(0)), self.launcher_char(wp.0 as u32)),
+            WM_ACTIVATE if kind == Kind::Launcher => {
+                if (wp.0 & 0xffff) as u32 == WA_INACTIVE && self.launcher_visible {
+                    return (Some(LRESULT(0)), vec![Cmd::HideLauncher]);
+                }
+                (None, vec![])
+            }
+            WM_MOUSEACTIVATE if kind == Kind::Desktop || matches!(kind, Kind::Bar(_)) => {
+                (Some(LRESULT(MA_NOACTIVATE as isize)), vec![])
+            }
+            WM_CLOSE if kind == Kind::Settings => {
+                self.settings_wnd = None;
+                self.surfs.remove(&h);
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                (Some(LRESULT(0)), vec![])
+            }
+            _ => (None, vec![]),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let tbc = *TASKBAR_CREATED.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_QUERYENDSESSION => return LRESULT(1),
+            WM_ENDSESSION => {
+                if wp.0 != 0 {
+                    safety::restore_taskbar();
+                    safety::log("WM_ENDSESSION: taskbar restored");
+                }
+                return LRESULT(0);
+            }
+            WM_WINDOWPOSCHANGING => {
+                let is_desktop = with_app(|a| a.desktop == hwnd).unwrap_or(false);
+                if is_desktop {
+                    let wp_ = &mut *(lp.0 as *mut WINDOWPOS);
+                    if wp_.flags.0 & SWP_NOZORDER.0 == 0 {
+                        wp_.hwndInsertAfter = desktop_insert_after(hwnd);
+                    }
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            _ => {}
+        }
+        if msg == tbc && tbc != 0 {
+            // Explorer restarted: hide its new taskbar again and re-register our appbars.
+            let on = with_app(|a| a.shell_on).unwrap_or(false);
+            if on {
+                safety::log("TaskbarCreated: explorer restarted, re-hiding");
+                safety::hide_taskbar();
+                run_cmd(Cmd::Relayout);
+            }
+            return LRESULT(0);
+        }
+        match with_app(|a| a.handle(hwnd, msg, wp, lp)) {
+            Some((res, cmds)) => {
+                run_cmds(cmds);
+                if let Some(r) = res {
+                    return r;
+                }
+            }
+            None => {
+                if msg == WM_PAINT {
+                    // App busy (re-entrant call): repaint shortly.
+                    let _ = PostMessageW(Some(hwnd), WM_REPAINT, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        if msg == WM_REPAINT {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}

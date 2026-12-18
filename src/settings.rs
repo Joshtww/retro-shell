@@ -1,0 +1,118 @@
+use serde::{Deserialize, Serialize};
+use windows::core::*;
+use windows::Win32::System::Registry::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeKind {
+    Classic,
+    Calm,
+    Dusk,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IconSize {
+    Small,
+    Medium,
+    Large,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: ThemeKind,
+    /// Percent. 0 = automatic (Classic: 150 %, others: follow monitor DPI).
+    pub scale: u32,
+    pub icon_size: IconSize,
+    /// Index into the theme's accent list.
+    pub accent_calm: usize,
+    pub accent_dusk: usize,
+    pub start_with_windows: bool,
+    /// Recently launched apps (most recent first).
+    pub recent: Vec<RecentItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecentItem {
+    pub target: String,
+    pub name: String,
+    pub time: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            theme: ThemeKind::Classic,
+            scale: 0,
+            icon_size: IconSize::Medium,
+            accent_calm: 0,
+            accent_dusk: 0,
+            start_with_windows: false,
+            recent: Vec::new(),
+        }
+    }
+}
+
+fn path() -> std::path::PathBuf {
+    crate::safety::data_dir().join("settings.json")
+}
+
+impl Settings {
+    pub fn load() -> Settings {
+        std::fs::read_to_string(path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let tmp = path().with_extension("json.tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, path());
+            }
+        }
+    }
+
+    pub fn effective_scale(&self, dpi: u32) -> f32 {
+        if self.scale >= 100 {
+            return self.scale.min(200) as f32 / 100.0;
+        }
+        match self.theme {
+            ThemeKind::Classic => 1.5,
+            _ => (dpi as f32 / 96.0).max(1.0),
+        }
+    }
+
+    pub fn push_recent(&mut self, target: &str, name: &str) {
+        self.recent.retain(|r| r.target != target);
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.recent.insert(0, RecentItem { target: target.into(), name: name.into(), time });
+        self.recent.truncate(6);
+    }
+}
+
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE: PCWSTR = w!("RetroShell");
+
+pub fn apply_autostart(on: bool) {
+    unsafe {
+        if on {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let cmd = format!("\"{}\"", exe.display());
+            let w: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
+            let _ = RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN_KEY,
+                RUN_VALUE,
+                REG_SZ.0,
+                Some(w.as_ptr() as *const _),
+                (w.len() * 2) as u32,
+            );
+        } else {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
+        }
+    }
+}

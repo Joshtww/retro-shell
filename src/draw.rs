@@ -1,0 +1,1042 @@
+//! Rendering of every surface for the three themes. Layout values follow the
+//! approved mockups (logical px; the canvas transform applies the scale).
+
+use windows::Win32::Foundation::*;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+use crate::app::{launcher_size, App, Hit, Role};
+use crate::gfx::*;
+use crate::icons;
+use crate::settings::{IconSize, ThemeKind};
+use crate::theme::*;
+
+pub struct Dc<'a> {
+    pub cv: &'a mut Canvas,
+    pub hits: Vec<(R, Hit)>,
+    pub hover: Option<Hit>,
+    pub scale: f32,
+}
+
+impl Dc<'_> {
+    fn hit(&mut self, r: R, h: Hit) {
+        self.hits.push((r, h));
+    }
+    fn hov(&self, h: &Hit) -> bool {
+        self.hover.as_ref() == Some(h)
+    }
+    fn ui(&self) {
+        self.cv.set_transform(self.scale, 0.0, 0.0);
+    }
+    fn logical(&self) -> (f32, f32) {
+        (self.cv.size.0 as f32 / self.scale, self.cv.size.1 as f32 / self.scale)
+    }
+    fn px(&self, logical: f32) -> u32 {
+        (logical * self.scale).round().max(16.0) as u32
+    }
+}
+
+const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+];
+
+fn now() -> SYSTEMTIME {
+    unsafe { GetLocalTime() }
+}
+fn clock12(st: &SYSTEMTIME) -> String {
+    let h = match st.wHour % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{}:{:02} {}", h, st.wMinute, if st.wHour < 12 { "AM" } else { "PM" })
+}
+fn clock24(st: &SYSTEMTIME) -> String {
+    format!("{:02}:{:02}", st.wHour, st.wMinute)
+}
+fn long_date(st: &SYSTEMTIME) -> String {
+    format!("{}, {} {}", DAYS[st.wDayOfWeek as usize % 7], st.wDay, MONTHS[(st.wMonth as usize + 11) % 12])
+}
+fn short_date(st: &SYSTEMTIME) -> String {
+    format!(
+        "{} {} {}",
+        &DAYS[st.wDayOfWeek as usize % 7][..3],
+        st.wDay,
+        &MONTHS[(st.wMonth as usize + 11) % 12][..3]
+    )
+}
+fn ago(t: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let d = now.saturating_sub(t);
+    match d {
+        0..=59 => "Just now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86399 => format!("{} h ago", d / 3600),
+        86400..=172799 => "Yesterday".into(),
+        _ => format!("{} days ago", d / 86400),
+    }
+}
+
+// ---- tiny original vector glyphs -----------------------------------------
+
+fn glyph_gear(cv: &Canvas, cx: f32, cy: f32, r: f32, c: C) {
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::PI / 4.0;
+        let (s, co) = a.sin_cos();
+        cv.line(cx + co * r * 0.55, cy + s * r * 0.55, cx + co * r, cy + s * r, c, r * 0.32);
+    }
+    cv.stroke_circle(cx, cy, r * 0.62, c, r * 0.22);
+    cv.stroke_circle(cx, cy, r * 0.22, c, r * 0.16);
+}
+
+fn glyph_power(cv: &Canvas, cx: f32, cy: f32, r: f32, c: C, w: f32) {
+    // arc approximated with a path (gap at the top)
+    let p = Path::new();
+    let mut p = p;
+    let steps = 24;
+    for i in 0..=steps {
+        let a = -std::f32::consts::FRAC_PI_2 + 0.6 + (2.0 * std::f32::consts::PI - 1.2) * i as f32 / steps as f32;
+        let (s, co) = a.sin_cos();
+        let (x, y) = (cx + co * r, cy + s * r);
+        p = if i == 0 { p.m(x, y) } else { p.l(x, y) };
+    }
+    let p = p.done();
+    cv.stroke_path(&p, c, w);
+    cv.line(cx, cy - r - 1.5, cx, cy - r * 0.15, c, w);
+}
+
+fn glyph_search(cv: &Canvas, x: f32, y: f32, c: C) {
+    cv.stroke_circle(x + 7.0, y + 7.0, 5.0, c, 1.5);
+    cv.line(x + 10.8, y + 10.8, x + 14.0, y + 14.0, c, 1.6);
+}
+
+fn glyph_folder(cv: &Canvas, x: f32, y: f32, s: f32) {
+    let k = s / 40.0;
+    let p = Path::new()
+        .m(x + 4.0 * k, y + 11.0 * k).l(x + 16.0 * k, y + 11.0 * k).l(x + 19.0 * k, y + 14.0 * k)
+        .l(x + 36.0 * k, y + 14.0 * k).l(x + 36.0 * k, y + 34.0 * k).l(x + 4.0 * k, y + 34.0 * k).z().done();
+    cv.fill_path(&p, hex(0xf6d06b));
+    cv.fill(R::new(x + 4.0 * k, y + 17.0 * k, 32.0 * k, 17.0 * k), hex(0xfbe08f));
+}
+
+fn glyph_monitor(cv: &Canvas, x: f32, y: f32, s: f32) {
+    let k = s / 40.0;
+    cv.fill_rr(R::new(x + 4.0 * k, y + 8.0 * k, 32.0 * k, 24.0 * k), 3.0 * k, hex(0xdfe9f7));
+    cv.stroke_rr(R::new(x + 4.0 * k, y + 8.0 * k, 32.0 * k, 24.0 * k), 3.0 * k, hex(0x5b7fb8), 1.0);
+    cv.fill(R::new(x + 8.0 * k, y + 12.0 * k, 24.0 * k, 15.0 * k), hex(0x3a7bd5));
+    cv.fill(R::new(x + 14.0 * k, y + 33.0 * k, 12.0 * k, 3.0 * k), hex(0x9aa8bd));
+}
+
+fn glyph_picture(cv: &Canvas, x: f32, y: f32, s: f32) {
+    let k = s / 40.0;
+    cv.fill(R::new(x + 5.0 * k, y + 9.0 * k, 30.0 * k, 22.0 * k), hex(0xffffff));
+    cv.stroke_rr(R::new(x + 5.0 * k, y + 9.0 * k, 30.0 * k, 22.0 * k), 0.0, hex(0x6f8aa6), 1.0);
+    let p = Path::new()
+        .m(x + 8.0 * k, y + 28.0 * k).l(x + 16.0 * k, y + 18.0 * k).l(x + 22.0 * k, y + 25.0 * k)
+        .l(x + 26.0 * k, y + 21.0 * k).l(x + 32.0 * k, y + 28.0 * k).z().done();
+    cv.fill_path(&p, hex(0x3bb35a));
+    cv.fill_circle(x + 27.0 * k, y + 14.0 * k, 2.2 * k, hex(0xf0a23a));
+}
+
+fn glyph_music(cv: &Canvas, x: f32, y: f32, s: f32) {
+    let k = s / 40.0;
+    let c = hex(0x3d6fd6);
+    cv.fill_circle(x + 14.0 * k, y + 28.0 * k, 5.0 * k, c);
+    cv.fill_circle(x + 27.0 * k, y + 24.0 * k, 4.0 * k, c);
+    let p = Path::new()
+        .m(x + 19.0 * k, y + 28.0 * k).l(x + 19.0 * k, y + 8.0 * k).l(x + 31.0 * k, y + 5.0 * k).l(x + 31.0 * k, y + 23.0 * k).done();
+    cv.stroke_path(&p, c, 3.0 * k);
+}
+
+fn glyph_tile(cv: &Canvas, x: f32, y: f32, s: f32, bg: u32, kind: u8) {
+    let k = s / 40.0;
+    cv.fill_rr(R::new(x + 5.0 * k, y + 5.0 * k, 30.0 * k, 30.0 * k), 5.0 * k, hex(bg));
+    let w = hex(0xffffff);
+    match kind {
+        0 => {
+            for i in 0..3 {
+                let yy = y + (14.0 + 6.0 * i as f32) * k;
+                cv.line(x + 12.0 * k, yy, x + 28.0 * k, yy, w, 2.5 * k);
+            }
+        }
+        1 => {
+            let p = Path::new().m(x + 13.0 * k, y + 14.0 * k).l(x + 19.0 * k, y + 20.0 * k).l(x + 13.0 * k, y + 26.0 * k).done();
+            cv.stroke_path(&p, w, 2.8 * k);
+            cv.line(x + 21.0 * k, y + 27.0 * k, x + 28.0 * k, y + 27.0 * k, w, 2.5 * k);
+        }
+        _ => {
+            cv.line(x + 20.0 * k, y + 11.0 * k, x + 20.0 * k, y + 25.0 * k, w, 3.0 * k);
+            let p = Path::new().m(x + 14.0 * k, y + 19.0 * k).l(x + 20.0 * k, y + 25.0 * k).l(x + 26.0 * k, y + 19.0 * k).done();
+            cv.stroke_path(&p, w, 3.0 * k);
+            cv.line(x + 13.0 * k, y + 30.0 * k, x + 27.0 * k, y + 30.0 * k, w, 2.5 * k);
+        }
+    }
+}
+
+/// The Retro Shell start logo: white disc, green wave, orange sun dot (original).
+fn start_logo(cv: &Canvas, x: f32, y: f32) {
+    cv.fill_circle(x + 11.0, y + 11.0, 10.0, hex(0xffffff));
+    let p = Path::new().m(x + 4.0, y + 12.0).q(x + 7.5, y + 8.0, x + 11.0, y + 12.0).t(x + 18.0, y + 12.0).done();
+    cv.stroke_path(&p, hex(0x2f8a2f), 2.2);
+    cv.fill_circle(x + 11.0, y + 7.0, 2.2, hex(0xf0a23a));
+}
+
+fn icon_px(sz: IconSize) -> f32 {
+    match sz {
+        IconSize::Small => 32.0,
+        IconSize::Medium => 40.0,
+        IconSize::Large => 52.0,
+    }
+}
+
+impl App {
+    fn icon_for(&self, src: &str, dc: &Dc, logical: f32) -> Option<std::rc::Rc<icons::Icon>> {
+        let want = dc.px(logical);
+        let size = if want <= 16 { 16 } else if want <= 24 { 24 } else if want <= 32 { 32 } else if want <= 48 { 48 } else if want <= 64 { 64 } else { 96 };
+        icons::for_path(src, size)
+    }
+
+    fn draw_task_icon(&self, dc: &mut Dc, h: isize, r: R) {
+        if let Some(ic) = self.task_icon(h) {
+            dc.cv.icon(&ic, r);
+        }
+    }
+
+    fn draw_prog_icon(&self, dc: &mut Dc, i: usize, r: R) {
+        if let Some(p) = self.programs.get(i) {
+            if let Some(ic) = self.icon_for(&p.target, dc, r.w) {
+                dc.cv.icon(&ic, r);
+            }
+        }
+    }
+
+    fn draw_target_icon(&self, dc: &mut Dc, target: &str, r: R) {
+        if let Some(ic) = self.icon_for(target, dc, r.w) {
+            dc.cv.icon(&ic, r);
+        }
+    }
+
+    // =====================================================================
+    // Desktop
+
+    pub fn draw_desktop(&self, dc: &mut Dc) {
+        let t = self.settings.theme;
+        let (w, h) = (dc.cv.size.0 as f32, dc.cv.size.1 as f32);
+        draw_wallpaper(dc.cv, t, self.accent(), w, h, 0.0, 0.0);
+        dc.ui();
+        let (lw, lh) = dc.logical();
+        dc.hit(R::new(0.0, 0.0, lw, lh), Hit::Background);
+        let st = now();
+        let fam = font_family(t);
+
+        // theme widgets
+        match t {
+            ThemeKind::Calm => {
+                dc.cv.text(&clock24(&st), R::new(56.0, 50.0, 400.0, 96.0), &Font::new(fam, 88.0, 300), hex(CALM_INK), Align::Left);
+                dc.cv.text(&long_date(&st), R::new(58.0, 146.0, 400.0, 26.0), &Font::new(fam, 18.0, 400), hex(CALM_INK2), Align::Left);
+            }
+            ThemeKind::Dusk => {
+                self.draw_calendar(dc, lw - 40.0 - 280.0, 64.0, &st);
+                let greet = match st.wHour {
+                    5..=11 => "Good morning",
+                    12..=17 => "Good afternoon",
+                    _ => "Good evening",
+                };
+                dc.cv.text(greet, R::new(lw - 48.0 - 600.0, lh - 48.0 - 90.0, 600.0, 60.0), &Font::new(fam, 48.0, 300), hex(DUSK_TEXT), Align::Right);
+                dc.cv.text(&long_date(&st), R::new(lw - 48.0 - 600.0, lh - 48.0 - 26.0, 600.0, 24.0), &Font::new(fam, 16.0, 400), hex(DUSK_TEXT2), Align::Right);
+            }
+            ThemeKind::Classic => {}
+        }
+
+        // icons (column-major flow)
+        let ip = icon_px(self.settings.icon_size);
+        let cell_w = ip + 44.0;
+        let cell_h = ip + 6.0 + 32.0 + 14.0;
+        let (x0, y0, ymax) = match t {
+            ThemeKind::Classic => (20.0, 20.0, lh - 40.0 - 8.0),
+            ThemeKind::Calm => (50.0, 196.0, lh - 104.0),
+            ThemeKind::Dusk => (100.0, 56.0, lh - 16.0),
+        };
+        let rows = (((ymax - y0) / cell_h).floor() as usize).max(1);
+        let font = Font::new(fam, 12.0, 400);
+        for (i, it) in self.desk_items.iter().enumerate() {
+            let (col, row) = (i / rows, i % rows);
+            let x = x0 + col as f32 * (cell_w + 6.0);
+            let y = y0 + row as f32 * cell_h;
+            let cell = R::new(x, y, cell_w, ip + 6.0 + 32.0 + 4.0);
+            let sel = self.desk_sel == Some(i);
+            let hov = dc.hov(&Hit::DeskIcon(i));
+            if sel || hov {
+                let a = if sel { 1.0 } else { 0.55 };
+                match t {
+                    ThemeKind::Classic => dc.cv.fill_rr(cell, 3.0, hexa(0x316ac5, 0.55 * a)),
+                    ThemeKind::Calm => dc.cv.fill_rr(cell, 10.0, hexa(CALM_INK, 0.10 * a)),
+                    ThemeKind::Dusk => dc.cv.fill_rr(cell, 10.0, hexa(0xffffff, 0.12 * a)),
+                }
+            }
+            if let Some(ic) = self.icon_for(&it.icon_src, dc, ip) {
+                dc.cv.icon(&ic, R::new(x + (cell_w - ip) / 2.0, y + 4.0, ip, ip));
+            }
+            let lr = R::new(x + 2.0, y + ip + 8.0, cell_w - 4.0, 32.0);
+            match t {
+                ThemeKind::Classic => {
+                    dc.cv.text_wrap(&it.name, R::new(lr.x + 1.0, lr.y + 1.0, lr.w, lr.h), &font, hexa(0x000000, 0.9), Align::Center);
+                    dc.cv.text_wrap(&it.name, lr, &font, hex(0xffffff), Align::Center);
+                }
+                ThemeKind::Calm => dc.cv.text_wrap(&it.name, lr, &Font::new(fam, 12.0, 500), hex(CALM_INK), Align::Center),
+                ThemeKind::Dusk => {
+                    dc.cv.text_wrap(&it.name, R::new(lr.x, lr.y + 1.0, lr.w, lr.h), &font, hexa(0x000000, 0.6), Align::Center);
+                    dc.cv.text_wrap(&it.name, lr, &font, hex(DUSK_TEXT), Align::Center);
+                }
+            }
+            dc.hit(cell, Hit::DeskIcon(i));
+        }
+    }
+
+    fn draw_calendar(&self, dc: &mut Dc, x: f32, y: f32, st: &SYSTEMTIME) {
+        let fam = DUSK_FONT;
+        let accent = self.accent();
+        let panel = R::new(x, y, 280.0, 300.0);
+        dc.cv.fill_rr(panel, 18.0, hexa(0x1e2438, 0.7));
+        dc.cv.stroke_rr(panel, 18.0, hexa(0xffffff, 0.08), 1.0);
+        let title = format!("{} {}", MONTHS[(st.wMonth as usize + 11) % 12], st.wYear);
+        dc.cv.text(&title, R::new(x + 18.0, y + 14.0, 244.0, 22.0), &Font::new(fam, 13.0, 600), hex(DUSK_TEXT), Align::Left);
+        let cw = 244.0 / 7.0;
+        for (i, d) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
+            dc.cv.text(d, R::new(x + 18.0 + i as f32 * cw, y + 46.0, cw, 20.0), &Font::new(fam, 12.0, 400), hex(DUSK_TEXT2), Align::Center);
+        }
+        // weekday of the 1st (Monday-first): from today's weekday.
+        let dow_today = (st.wDayOfWeek as i32 + 6) % 7; // Mon=0
+        let first = ((dow_today - (st.wDay as i32 - 1) % 7) + 7) % 7;
+        let dim = match st.wMonth {
+            2 => {
+                let y = st.wYear as i32;
+                if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 }
+            }
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        for d in 1..=dim {
+            let idx = first + d - 1;
+            let (c, r) = (idx % 7, idx / 7);
+            let cx = x + 18.0 + c as f32 * cw;
+            let cy = y + 70.0 + r as f32 * 32.0;
+            let today = d == st.wDay as i32;
+            if today {
+                dc.cv.fill_circle(cx + cw / 2.0, cy + 14.0, 14.0, accent);
+            }
+            dc.cv.text(
+                &d.to_string(),
+                R::new(cx, cy, cw, 28.0),
+                &Font::new(fam, 12.0, if today { 600 } else { 400 }),
+                if today { hex(DUSK_GROUND) } else { hex(DUSK_TEXT) },
+                Align::Center,
+            );
+        }
+        dc.cv.text("No events today", R::new(x + 18.0, y + 268.0, 244.0, 20.0), &Font::new(fam, 12.0, 400), hex(DUSK_TEXT2), Align::Left);
+    }
+
+    // =====================================================================
+    // Bars
+
+    pub fn draw_bar(&self, dc: &mut Dc, role: Role, hwnd: HWND) {
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(hwnd, &mut wr);
+        }
+        let t = self.settings.theme;
+        if role != Role::ClassicTaskbar {
+            draw_wallpaper(dc.cv, t, self.accent(), self.screen.0 as f32, self.screen.1 as f32, -wr.left as f32, -wr.top as f32);
+        }
+        dc.ui();
+        match role {
+            Role::ClassicTaskbar => self.draw_classic_taskbar(dc),
+            Role::CalmDock => self.draw_calm_dock(dc),
+            Role::DuskTop => self.draw_dusk_top(dc),
+            Role::DuskDock => self.draw_dusk_dock(dc),
+        }
+    }
+
+    fn draw_classic_taskbar(&self, dc: &mut Dc) {
+        let (lw, lh) = dc.logical();
+        let fam = CLASSIC_FONT;
+        dc.cv.vgrad(R::new(0.0, 0.0, lw, lh), 0.0, &[(0.0, hex(0x3f8cf0)), (0.1, hex(0x245edb)), (0.5, hex(0x2257d5)), (1.0, hex(0x1a48b8))]);
+
+        // start button
+        let sr = R::new(0.0, 0.0, 104.0, lh);
+        let open = self.launcher_visible;
+        let hov = dc.hov(&Hit::Start);
+        let stops: [(f32, C); 4] = if open {
+            [(0.0, hex(0x2f8a2f)), (0.15, hex(0x2a7a2a)), (0.85, hex(0x2f8a2f)), (1.0, hex(0x379b37))]
+        } else if hov {
+            [(0.0, hex(0x79d679)), (0.15, hex(0x47b047)), (0.85, hex(0x379b37)), (1.0, hex(0x2f8a2f))]
+        } else {
+            [(0.0, hex(0x5fc35f)), (0.15, hex(0x379b37)), (0.85, hex(0x2f8a2f)), (1.0, hex(0x2a7a2a))]
+        };
+        let p = rr_path(sr, 0.0, 16.0, 16.0, 0.0);
+        dc.cv.fill_path_grad(&p, (0.0, 0.0), (0.0, lh), &stops);
+        dc.cv.line(sr.right() - 1.0, 14.0, sr.right() - 1.0, lh - 14.0, hexa(0x000000, 0.18), 2.0);
+        start_logo(dc.cv, 12.0, (lh - 22.0) / 2.0);
+        let sf = Font::new(fam, 19.0, 700).italic();
+        dc.cv.text("start", R::new(43.0, 1.0, 60.0, lh), &sf, hex(0x1a4a1a), Align::Left);
+        dc.cv.text("start", R::new(42.0, 0.0, 60.0, lh), &sf, hex(0xffffff), Align::Left);
+        dc.hit(sr, Hit::Start);
+
+        // tray
+        let st = now();
+        let clock = clock12(&st);
+        let cf = Font::new(fam, 12.0, 400);
+        let tw = dc.cv.measure(&clock, &cf);
+        let tray_w = 14.0 + 18.0 + 10.0 + tw + 14.0;
+        let tr = R::new(lw - tray_w, 0.0, tray_w, lh);
+        dc.cv.vgrad(tr, 0.0, &[(0.0, hex(0x18a0f0)), (0.1, hex(0x0f8ee0)), (1.0, hex(0x0b76cc))]);
+        dc.cv.line(tr.x + 0.5, 0.0, tr.x + 0.5, lh, hex(0x0a3f9c), 1.0);
+        let gr = R::new(tr.x + 10.0, (lh - 24.0) / 2.0, 24.0, 24.0);
+        if dc.hov(&Hit::SettingsBtn) {
+            dc.cv.fill_rr(gr, 4.0, hexa(0xffffff, 0.2));
+        }
+        glyph_gear(dc.cv, gr.x + 12.0, gr.y + 12.0, 7.0, hex(0xffffff));
+        dc.hit(gr, Hit::SettingsBtn);
+        dc.cv.text(&clock, R::new(tr.x + 42.0, 0.0, tw + 4.0, lh), &cf, hex(0xffffff), Align::Left);
+
+        // task buttons
+        let x0 = 110.0;
+        let avail = tr.x - 6.0 - x0;
+        let n = self.tasks.len();
+        if n > 0 {
+            let gap = 4.0;
+            let bw = ((avail - gap * (n as f32 - 1.0)) / n as f32).min(170.0).max(28.0);
+            for (i, tk) in self.tasks.iter().enumerate() {
+                let x = x0 + i as f32 * (bw + gap);
+                if x + bw > tr.x {
+                    break;
+                }
+                let r = R::new(x, (lh - 30.0) / 2.0, bw, 30.0);
+                let active = self.is_fg(tk.hwnd);
+                let hov = dc.hov(&Hit::Task(tk.hwnd));
+                if active {
+                    dc.cv.fill_rr(r, 3.0, hex(0x1b4cb6));
+                    dc.cv.fill_rr(R::new(r.x, r.y, r.w, 3.0), 1.5, hexa(0x000000, 0.25));
+                    dc.cv.stroke_rr(r, 3.0, hex(0x0f3a9c), 1.0);
+                } else {
+                    let (a, b) = if hov { (0x6aaaf8, 0x3d7fea) } else { (0x4d95f2, 0x2f6fe0) };
+                    dc.cv.vgrad(r, 3.0, &[(0.0, hex(a)), (1.0, hex(b))]);
+                    dc.cv.stroke_rr(r, 3.0, hexa(0xffffff, 0.25), 1.0);
+                }
+                self.draw_task_icon(dc, tk.hwnd, R::new(r.x + 7.0, r.y + 7.0, 16.0, 16.0));
+                if bw > 50.0 {
+                    dc.cv.text(&tk.title, R::new(r.x + 29.0, r.y, r.w - 35.0, r.h), &cf, hex(0xffffff), Align::Left);
+                }
+                dc.hit(r, Hit::Task(tk.hwnd));
+            }
+        }
+    }
+
+    /// Pins shown in docks (first 4 pinned programs).
+    fn dock_pins(&self) -> Vec<usize> {
+        self.pins.iter().take(4).copied().collect()
+    }
+
+    fn draw_calm_dock(&self, dc: &mut Dc) {
+        let (lw, lh) = dc.logical();
+        let fam = CALM_FONT;
+        let accent = self.accent();
+        let ink = hex(CALM_INK);
+        let pins = self.dock_pins();
+        let n_run = self.tasks.len();
+        let item = 46.0;
+        let gap = 6.0;
+        let mut w = 10.0 + item + gap + 9.0 + gap;
+        w += pins.len() as f32 * (item + gap);
+        if n_run > 0 && !pins.is_empty() {
+            w += 9.0 + gap;
+        }
+        w += n_run as f32 * (item + gap);
+        w = w - gap + 10.0;
+        let max_w = lw - 2.0 * 220.0;
+        let w = w.min(max_w.max(200.0));
+        let dock = R::new((lw - w) / 2.0, lh - 20.0 - 64.0, w, 64.0);
+        for (d, a) in [(10.0, 0.035), (5.0, 0.05), (2.0, 0.06)] {
+            dc.cv.fill_rr(R::new(dock.x - d * 0.3, dock.y + d * 0.6, dock.w + d * 0.6, dock.h + d * 0.4), 20.0 + d * 0.3, hexa(CALM_INK, a));
+        }
+        dc.cv.fill_rr(dock, 20.0, hexa(CALM_PANEL, 0.82));
+        dc.cv.stroke_rr(dock, 20.0, hexa(CALM_INK, 0.08), 1.0);
+        dc.cv.clip(dock);
+        let iy = dock.y + 9.0;
+        let mut x = dock.x + 10.0;
+        // launcher
+        let lr = R::new(x, iy, item, item);
+        let lc = if dc.hov(&Hit::Start) || self.launcher_visible { C { a: 1.0, ..accent }.with_a(0.85).over(hex(CALM_INK)) } else { accent };
+        dc.cv.fill_rr(lr, 12.0, lc);
+        let (ox, oy) = (lr.x + 13.0, lr.y + 13.0);
+        let k = 20.0 / 24.0;
+        for (a, b) in [(4.0, 4.0), (14.0, 4.0), (4.0, 14.0), (14.0, 14.0)] {
+            dc.cv.stroke_rr(R::new(ox + a * k - 1.0, oy + b * k - 1.0, 6.0 * k + 2.0, 6.0 * k + 2.0), 1.5, hex(CALM_PANEL), 1.6);
+        }
+        dc.hit(lr, Hit::Start);
+        x += item + gap;
+        dc.cv.fill(R::new(x + 4.0, dock.y + 18.0, 1.0, 28.0), hexa(CALM_INK, 0.12));
+        x += 9.0 + gap;
+        for &p in &pins {
+            let r = R::new(x, iy, item, item);
+            if dc.hov(&Hit::Pin(p)) {
+                dc.cv.fill_rr(r, 12.0, hexa(CALM_INK, 0.06));
+            }
+            self.draw_prog_icon(dc, p, R::new(r.x + 10.0, r.y + 8.0, 26.0, 26.0));
+            dc.hit(r, Hit::Pin(p));
+            x += item + gap;
+        }
+        if n_run > 0 && !pins.is_empty() {
+            dc.cv.fill(R::new(x + 4.0, dock.y + 18.0, 1.0, 28.0), hexa(CALM_INK, 0.12));
+            x += 9.0 + gap;
+        }
+        for tk in &self.tasks {
+            let r = R::new(x, iy, item, item);
+            let active = self.is_fg(tk.hwnd);
+            if active {
+                dc.cv.fill_rr(r, 12.0, hex(0xe7e1d6));
+            } else if dc.hov(&Hit::Task(tk.hwnd)) {
+                dc.cv.fill_rr(r, 12.0, hexa(CALM_INK, 0.06));
+            }
+            self.draw_task_icon(dc, tk.hwnd, R::new(r.x + 10.0, r.y + 7.0, 26.0, 26.0));
+            dc.cv.fill_circle(r.x + item / 2.0, r.y + item - 5.0, 2.0, accent);
+            dc.hit(r, Hit::Task(tk.hwnd));
+            x += item + gap;
+        }
+        dc.cv.unclip();
+
+        // tray pill
+        let st = now();
+        let clock = clock24(&st);
+        let cf = Font::new(fam, 13.0, 500);
+        let tw = dc.cv.measure(&clock, &cf);
+        let pw = 18.0 + 24.0 + 12.0 + tw + 18.0;
+        let pill = R::new(lw - 20.0 - pw, lh - 20.0 - 64.0, pw, 64.0);
+        dc.cv.fill_rr(pill, 20.0, hexa(CALM_PANEL, 0.82));
+        dc.cv.stroke_rr(pill, 20.0, hexa(CALM_INK, 0.08), 1.0);
+        let gr = R::new(pill.x + 12.0, pill.y + 14.0, 36.0, 36.0);
+        if dc.hov(&Hit::SettingsBtn) {
+            dc.cv.fill_rr(gr, 10.0, hexa(CALM_INK, 0.07));
+        }
+        glyph_gear(dc.cv, gr.x + 18.0, gr.y + 18.0, 8.0, ink);
+        dc.hit(gr, Hit::SettingsBtn);
+        dc.cv.text(&clock, R::new(pill.x + 54.0, pill.y, tw + 4.0, 64.0), &cf, ink, Align::Left);
+    }
+
+    fn draw_dusk_top(&self, dc: &mut Dc) {
+        let (lw, lh) = dc.logical();
+        let fam = DUSK_FONT;
+        dc.cv.fill(R::new(0.0, 0.0, lw, lh), hexa(0x0e121e, 0.55));
+        let active = self
+            .tasks
+            .iter()
+            .find(|t| self.is_fg(t.hwnd))
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "Desktop".into());
+        let st = now();
+        let center = format!("{}  ·  {}", short_date(&st), clock24(&st));
+        dc.cv.text(&active, R::new(16.0, 0.0, (lw / 2.0 - 140.0).max(80.0), lh), &Font::new(fam, 13.0, 600), hex(DUSK_TEXT), Align::Left);
+        dc.cv.text(&center, R::new(lw / 2.0 - 150.0, 0.0, 300.0, lh), &Font::new(fam, 13.0, 500), hex(DUSK_TEXT), Align::Center);
+        let gr = R::new(lw - 16.0 - 28.0, (lh - 28.0) / 2.0, 28.0, 28.0);
+        if dc.hov(&Hit::SettingsBtn) {
+            dc.cv.fill_rr(gr, 8.0, hexa(0xffffff, 0.12));
+        }
+        glyph_gear(dc.cv, gr.x + 14.0, gr.y + 14.0, 7.0, hex(DUSK_TEXT));
+        dc.hit(gr, Hit::SettingsBtn);
+    }
+
+    fn draw_dusk_dock(&self, dc: &mut Dc) {
+        let (_lw, lh) = dc.logical();
+        let accent = self.accent();
+        let pins = self.dock_pins();
+        let n_run = self.tasks.len();
+        let item = 48.0;
+        let gap = 6.0;
+        let mut hgt = 10.0 + item + gap + 9.0 + gap + pins.len() as f32 * (item + gap);
+        if n_run > 0 && !pins.is_empty() {
+            hgt += 9.0 + gap;
+        }
+        hgt += n_run as f32 * (item + gap) - gap + 10.0;
+        let hgt = hgt.min(lh - 24.0);
+        let dock = R::new(16.0, ((lh - hgt) / 2.0).max(12.0), 64.0, hgt);
+        dc.cv.fill_rr(dock, 22.0, hexa(0x1e2438, 0.7));
+        dc.cv.stroke_rr(dock, 22.0, hexa(0xffffff, 0.08), 1.0);
+        let ix = dock.x + 8.0;
+        let mut y = dock.y + 10.0;
+        let lr = R::new(ix, y, item, item);
+        let lc = if dc.hov(&Hit::Start) || self.launcher_visible { accent.with_a(0.8).over(hex(0xffffff)) } else { accent };
+        dc.cv.fill_rr(lr, 16.0, lc);
+        let k = 20.0 / 24.0;
+        for a in [6.0, 12.0, 18.0] {
+            for b in [6.0, 12.0, 18.0] {
+                dc.cv.fill_circle(lr.x + 14.0 + a * k, lr.y + 14.0 + b * k, 1.6, hex(DUSK_GROUND));
+            }
+        }
+        dc.hit(lr, Hit::Start);
+        y += item + gap;
+        dc.cv.fill(R::new(dock.x + 18.0, y + 4.0, 28.0, 1.0), hexa(0xffffff, 0.12));
+        y += 9.0 + gap;
+        dc.cv.clip(R::new(0.0, dock.y, 96.0, dock.h - 8.0));
+        for &p in &pins {
+            let r = R::new(ix, y, item, item);
+            if dc.hov(&Hit::Pin(p)) {
+                dc.cv.fill_rr(r, 16.0, hexa(0xffffff, 0.07));
+            }
+            self.draw_prog_icon(dc, p, R::new(r.x + 12.0, r.y + 12.0, 24.0, 24.0));
+            dc.hit(r, Hit::Pin(p));
+            y += item + gap;
+        }
+        if n_run > 0 && !pins.is_empty() {
+            dc.cv.fill(R::new(dock.x + 18.0, y + 4.0, 28.0, 1.0), hexa(0xffffff, 0.12));
+            y += 9.0 + gap;
+        }
+        for tk in &self.tasks {
+            let r = R::new(ix, y, item, item);
+            let active = self.is_fg(tk.hwnd);
+            if active {
+                dc.cv.fill_rr(r, 16.0, hexa(0xffffff, 0.10));
+                dc.cv.fill_rr(R::new(r.x - 8.0, r.y + 16.0, 3.0, 16.0), 1.5, accent);
+            } else {
+                if dc.hov(&Hit::Task(tk.hwnd)) {
+                    dc.cv.fill_rr(r, 16.0, hexa(0xffffff, 0.07));
+                }
+                dc.cv.fill_rr(R::new(r.x - 8.0, r.y + 18.0, 3.0, 12.0), 1.5, hexa(0xffffff, 0.35));
+            }
+            self.draw_task_icon(dc, tk.hwnd, R::new(r.x + 12.0, r.y + 12.0, 24.0, 24.0));
+            dc.hit(r, Hit::Task(tk.hwnd));
+            y += item + gap;
+        }
+        dc.cv.unclip();
+    }
+
+    // =====================================================================
+    // Launcher
+
+    pub fn draw_launcher(&self, dc: &mut Dc) {
+        dc.ui();
+        match self.settings.theme {
+            ThemeKind::Classic => self.draw_start_classic(dc),
+            ThemeKind::Calm => self.draw_launcher_modern(dc, false),
+            ThemeKind::Dusk => self.draw_launcher_modern(dc, true),
+        }
+    }
+
+    fn draw_start_classic(&self, dc: &mut Dc) {
+        let (lw, lh) = launcher_size(ThemeKind::Classic);
+        let fam = CLASSIC_FONT;
+        let f12 = Font::new(fam, 12.0, 400);
+        let f12b = Font::new(fam, 12.0, 700);
+        dc.cv.clear(hex(0x1c50c4));
+        // header
+        let hr = R::new(2.0, 2.0, lw - 4.0, 62.0);
+        dc.cv.vgrad(hr, 6.0, &[(0.0, hex(0x1f6ae0)), (0.6, hex(0x1556cc)), (1.0, hex(0x0f47b5))]);
+        dc.cv.fill(R::new(2.0, 56.0, lw - 4.0, 8.0), hex(0x0f47b5));
+        dc.cv.fill(R::new(2.0, 62.0, lw - 4.0, 2.0), hex(0xf0a23a));
+        let av = R::new(12.0, 11.0, 44.0, 44.0);
+        dc.cv.grad(av, 4.0, (av.x, av.y), (av.right(), av.bottom()), &[(0.0, hex(0xffcf6e)), (1.0, hex(0xe2762b))]);
+        dc.cv.stroke_rr(av, 4.0, hex(0xffffff), 2.0);
+        let uf = Font::new(fam, 16.0, 700);
+        dc.cv.text(&self.user, R::new(67.0, 3.0, 300.0, 62.0), &uf, hex(0x0a246a), Align::Left);
+        dc.cv.text(&self.user, R::new(66.0, 2.0, 300.0, 62.0), &uf, hex(0xffffff), Align::Left);
+
+        // body
+        let body_y = 64.0;
+        let foot_y = lh - 2.0 - 44.0;
+        let colw = (lw - 4.0) / 2.0;
+        dc.cv.fill(R::new(2.0, body_y, colw, foot_y - body_y), hex(0xffffff));
+        dc.cv.fill(R::new(2.0 + colw, body_y, colw, foot_y - body_y), hex(0xd3e5fa));
+        dc.cv.fill(R::new(2.0 + colw, body_y, 1.0, foot_y - body_y), hex(0x95bdee));
+
+        // search box
+        let sb = R::new(8.0, body_y + 8.0, colw - 12.0, 26.0);
+        dc.cv.fill(sb, hex(0xffffff));
+        dc.cv.stroke_rr(sb, 0.0, hex(0x7f9db9), 1.0);
+        glyph_search(dc.cv, sb.x + 5.0, sb.y + 5.0, hex(0x3d6fd6));
+        if self.query.is_empty() {
+            dc.cv.text("Type to search programs", R::new(sb.x + 24.0, sb.y, sb.w - 28.0, sb.h), &f12, hex(0x8a8a8a), Align::Left);
+        } else {
+            let q = format!("{}|", self.query);
+            dc.cv.text(&q, R::new(sb.x + 24.0, sb.y, sb.w - 28.0, sb.h), &f12, hex(0x000000), Align::Left);
+        }
+        dc.hit(sb, Hit::Search);
+
+        let lx = 6.0;
+        let lwid = colw - 8.0;
+        let top = sb.bottom() + 6.0;
+        if !self.list_mode() {
+            // pinned
+            let mut y = top;
+            for &p in self.pins.iter().take(8) {
+                let r = R::new(lx, y, lwid, 34.0);
+                let h = Hit::Pin(p);
+                let hov = dc.hov(&h);
+                if hov {
+                    dc.cv.fill(r, hex(0x316ac5));
+                }
+                self.draw_prog_icon(dc, p, R::new(r.x + 6.0, r.y + 3.0, 28.0, 28.0));
+                let name = self.programs.get(p).map(|p| p.name.as_str()).unwrap_or("");
+                dc.cv.text(name, R::new(r.x + 42.0, r.y, r.w - 46.0, r.h), &f12b, if hov { hex(0xffffff) } else { hex(0x000000) }, Align::Left);
+                dc.hit(r, h);
+                y += 34.0;
+            }
+            if self.programs.is_empty() {
+                dc.cv.text("Loading programs…", R::new(lx + 8.0, top, lwid, 30.0), &f12, hex(0x555555), Align::Left);
+            }
+            let sep_y = foot_y - 40.0;
+            dc.cv.fill(R::new(lx + 6.0, sep_y, lwid - 12.0, 1.0), hex(0xd6d3c4));
+            let ar = R::new(lx, sep_y + 4.0, lwid, 32.0);
+            let hov = dc.hov(&Hit::AllPrograms);
+            if hov {
+                dc.cv.fill(ar, hex(0x316ac5));
+            }
+            let tc = if hov { hex(0xffffff) } else { hex(0x000000) };
+            dc.cv.text("All Programs", R::new(ar.x, ar.y, ar.w - 30.0, ar.h), &f12b, tc, Align::Center);
+            let aw = dc.cv.measure("All Programs", &f12b);
+            let cx = ar.x + (ar.w - 30.0) / 2.0 + aw / 2.0 + 14.0;
+            dc.cv.fill_circle(cx, ar.y + 16.0, 8.0, hex(0x3aa23a));
+            let p = Path::new().m(cx - 2.0, ar.y + 12.0).l(cx + 2.0, ar.y + 16.0).l(cx - 2.0, ar.y + 20.0).done();
+            dc.cv.stroke_path(&p, hex(0xffffff), 2.0);
+            dc.hit(ar, Hit::AllPrograms);
+        } else {
+            let row_h = 26.0;
+            let show_back = self.all_programs;
+            let bottom = if show_back { foot_y - 32.0 } else { foot_y - 4.0 };
+            let rows = ((bottom - top) / row_h).floor() as usize;
+            self.list_rows.set(rows.max(1));
+            let mut y = top;
+            for (k, &p) in self.results.iter().enumerate().skip(self.scroll).take(rows) {
+                let r = R::new(lx, y, lwid, row_h);
+                let h = Hit::Prog(p);
+                let on = dc.hov(&h) || k == self.sel;
+                if on {
+                    dc.cv.fill(r, hex(0x316ac5));
+                }
+                self.draw_prog_icon(dc, p, R::new(r.x + 5.0, r.y + 3.0, 20.0, 20.0));
+                dc.cv.text(&self.programs[p].name, R::new(r.x + 32.0, r.y, r.w - 36.0, r.h), &f12, if on { hex(0xffffff) } else { hex(0x000000) }, Align::Left);
+                dc.hit(r, h);
+                y += row_h;
+            }
+            if self.results.is_empty() {
+                dc.cv.text("No matching programs", R::new(lx + 8.0, top, lwid, 30.0), &f12, hex(0x555555), Align::Left);
+            }
+            if show_back {
+                let br = R::new(lx, foot_y - 30.0, lwid, 28.0);
+                let hov = dc.hov(&Hit::BackFromAll);
+                if hov {
+                    dc.cv.fill(br, hex(0x316ac5));
+                }
+                dc.cv.text("◂  Back", br.inset(2.0), &f12b, if hov { hex(0xffffff) } else { hex(0x000000) }, Align::Center);
+                dc.hit(br, Hit::BackFromAll);
+            }
+        }
+
+        // right column
+        let rx = 2.0 + colw + 4.0;
+        let rw = colw - 8.0;
+        let mut y = body_y + 8.0;
+        let navy = hex(0x0a246a);
+        let places: [(&str, &'static str, u8); 4] = [
+            ("My Documents", "shell:Personal", 0),
+            ("My Pictures", "shell:My Pictures", 1),
+            ("My Music", "shell:My Music", 2),
+            ("My Computer", "shell:MyComputerFolder", 3),
+        ];
+        for (name, target, g) in places {
+            let r = R::new(rx, y, rw, 34.0);
+            let h = Hit::Place(target);
+            let hov = dc.hov(&h);
+            if hov {
+                dc.cv.fill(r, hex(0x316ac5));
+            }
+            match g {
+                0 => glyph_folder(dc.cv, r.x + 5.0, r.y + 5.0, 24.0),
+                1 => glyph_picture(dc.cv, r.x + 5.0, r.y + 5.0, 24.0),
+                2 => glyph_music(dc.cv, r.x + 5.0, r.y + 5.0, 24.0),
+                _ => glyph_monitor(dc.cv, r.x + 5.0, r.y + 5.0, 24.0),
+            }
+            dc.cv.text(name, R::new(r.x + 36.0, r.y, r.w - 40.0, r.h), &f12b, if hov { hex(0xffffff) } else { navy }, Align::Left);
+            dc.hit(r, h);
+            y += 34.0;
+        }
+        dc.cv.fill(R::new(rx + 6.0, y + 4.0, rw - 12.0, 1.0), hex(0x95bdee));
+        y += 10.0;
+        let items: [(&str, Hit, u32, u8); 3] = [
+            ("Settings", Hit::SettingsBtn, 0x7aa7e0, 0),
+            ("Run…", Hit::RunDialog, 0x5b86c9, 1),
+            ("Back to Windows 11", Hit::BackToWindows, 0x3d6fd6, 2),
+        ];
+        for (name, h, bg, g) in items {
+            let r = R::new(rx, y, rw, 34.0);
+            let hov = dc.hov(&h);
+            if hov {
+                dc.cv.fill(r, hex(0x316ac5));
+            }
+            glyph_tile(dc.cv, r.x + 5.0, r.y + 5.0, 24.0, bg, g);
+            dc.cv.text(name, R::new(r.x + 36.0, r.y, r.w - 40.0, r.h), &f12, if hov { hex(0xffffff) } else { navy }, Align::Left);
+            dc.hit(r, h);
+            y += 34.0;
+        }
+
+        // footer
+        let fr = R::new(2.0, foot_y, lw - 4.0, 44.0);
+        dc.cv.vgrad(fr, 0.0, &[(0.0, hex(0x1f6ae0)), (1.0, hex(0x1046b8))]);
+        let ff = Font::new(fam, 12.0, 400);
+        let exit_w = 34.0 + dc.cv.measure("Exit shell", &ff) + 8.0;
+        let log_w = 34.0 + dc.cv.measure("Log off", &ff) + 8.0;
+        let er = R::new(fr.right() - 10.0 - exit_w, fr.y + 6.0, exit_w, 32.0);
+        let lr = R::new(er.x - 10.0 - log_w, fr.y + 6.0, log_w, 32.0);
+        for (r, h, label, col) in [(lr, Hit::LogOff, "Log off", 0xf0a23a), (er, Hit::ExitShell, "Exit shell", 0xd9401f)] {
+            if dc.hov(&h) {
+                dc.cv.fill_rr(r, 3.0, hexa(0xffffff, 0.15));
+            }
+            let ic = R::new(r.x + 4.0, r.y + 4.0, 24.0, 24.0);
+            dc.cv.fill_rr(ic, 4.0, hex(col));
+            dc.cv.stroke_rr(ic, 4.0, hex(0xffffff), 1.0);
+            if h == Hit::LogOff {
+                dc.cv.line(ic.x + 7.0, ic.y + 12.0, ic.x + 17.0, ic.y + 12.0, hex(0xffffff), 2.0);
+                let p = Path::new().m(ic.x + 13.0, ic.y + 8.0).l(ic.x + 17.0, ic.y + 12.0).l(ic.x + 13.0, ic.y + 16.0).done();
+                dc.cv.stroke_path(&p, hex(0xffffff), 2.0);
+            } else {
+                glyph_power(dc.cv, ic.x + 12.0, ic.y + 13.0, 5.5, hex(0xffffff), 2.0);
+            }
+            dc.cv.text(label, R::new(r.x + 34.0, r.y, r.w - 34.0, r.h), &ff, hex(0xffffff), Align::Left);
+            dc.hit(r, h);
+        }
+    }
+
+    fn draw_launcher_modern(&self, dc: &mut Dc, dusk: bool) {
+        let t = if dusk { ThemeKind::Dusk } else { ThemeKind::Calm };
+        let (lw, lh) = launcher_size(t);
+        let fam = font_family(t);
+        let accent = self.accent();
+        let (bg, fg, fg2, field, sel_bg, hov_bg) = if dusk {
+            (hex(0x1d2337), hex(DUSK_TEXT), hex(DUSK_TEXT2), hexa(0xffffff, 0.06), hexa(0xffffff, 0.09), hexa(0xffffff, 0.06))
+        } else {
+            (hex(0xf8f6f1), hex(CALM_INK), hex(CALM_INK2), hex(CALM_GROUND), hex(0xe7e1d6), hexa(CALM_INK, 0.05))
+        };
+        dc.cv.clear(bg);
+        dc.cv.stroke_rr(R::new(0.0, 0.0, lw, lh), 8.0, if dusk { hexa(0xffffff, 0.08) } else { hexa(CALM_INK, 0.08) }, 1.0);
+        let pad = 20.0;
+        let inner = lw - 2.0 * pad;
+        // search
+        let sb = R::new(pad, pad, inner, 44.0);
+        dc.cv.fill_rr(sb, if dusk { 14.0 } else { 12.0 }, field);
+        glyph_search(dc.cv, sb.x + 13.0, sb.y + 14.0, fg2);
+        let f13 = Font::new(fam, 13.0, 400);
+        if self.query.is_empty() {
+            dc.cv.text(if dusk { "Type to search" } else { "Search apps and files" }, R::new(sb.x + 38.0, sb.y, sb.w - 50.0, sb.h), &f13, fg2, Align::Left);
+        } else {
+            dc.cv.text(&format!("{}|", self.query), R::new(sb.x + 38.0, sb.y, sb.w - 50.0, sb.h), &f13, fg, Align::Left);
+        }
+        dc.hit(sb, Hit::Search);
+        let label = Font::new(fam, 12.0, 600);
+        let f12 = Font::new(fam, 12.0, 400);
+        let foot_h = if dusk { 40.0 } else { 36.0 };
+        let foot_y = lh - pad - foot_h;
+        let mut y = sb.bottom() + if dusk { 16.0 } else { 18.0 };
+
+        if self.list_mode() {
+            let row_h = 38.0;
+            let bottom = foot_y - 14.0;
+            let rows = ((bottom - y) / row_h).floor() as usize;
+            self.list_rows.set(rows.max(1));
+            for (k, &p) in self.results.iter().enumerate().skip(self.scroll).take(rows) {
+                let r = R::new(pad, y, inner, row_h - 2.0);
+                let h = Hit::Prog(p);
+                if k == self.sel {
+                    dc.cv.fill_rr(r, if dusk { 12.0 } else { 10.0 }, sel_bg);
+                } else if dc.hov(&h) {
+                    dc.cv.fill_rr(r, 10.0, hov_bg);
+                }
+                self.draw_prog_icon(dc, p, R::new(r.x + 10.0, r.y + 6.0, 24.0, 24.0));
+                dc.cv.text(&self.programs[p].name, R::new(r.x + 46.0, r.y, r.w - 56.0, r.h), &f13, fg, Align::Left);
+                dc.hit(r, h);
+                y += row_h;
+            }
+            if self.results.is_empty() {
+                dc.cv.text("No matching apps", R::new(pad + 12.0, y, inner, 30.0), &f13, fg2, Align::Left);
+            }
+        } else {
+            if !dusk {
+                dc.cv.text("PINNED", R::new(pad, y, 200.0, 16.0), &label, fg2, Align::Left);
+                y += 22.0;
+            }
+            let cols = 4.0;
+            let gap = if dusk { 6.0 } else { 8.0 };
+            let cw = (inner - gap * (cols - 1.0)) / cols;
+            let ch = if dusk { 92.0 } else { 88.0 };
+            let soft = [0xdfe6dc, 0xe4e0ef, 0xefe4d8, 0xdde5ec];
+            for (i, &p) in self.pins.iter().take(8).enumerate() {
+                let (c, r) = (i % 4, i / 4);
+                let cell = R::new(pad + c as f32 * (cw + gap), y + r as f32 * (ch + gap), cw, ch);
+                let h = Hit::Pin(p);
+                if dc.hov(&h) {
+                    dc.cv.fill_rr(cell, if dusk { 14.0 } else { 12.0 }, hov_bg);
+                }
+                let cx = cell.x + cw / 2.0;
+                if dusk {
+                    let ring = if i % 2 == 1 { hexa(0xffffff, 0.18) } else { accent };
+                    dc.cv.stroke_circle(cx, cell.y + 10.0 + 25.0, 25.0, ring, 1.5);
+                    self.draw_prog_icon(dc, p, R::new(cx - 13.0, cell.y + 22.0, 26.0, 26.0));
+                } else {
+                    dc.cv.fill_rr(R::new(cx - 24.0, cell.y + 10.0, 48.0, 48.0), 14.0, hex(soft[i % 4]));
+                    self.draw_prog_icon(dc, p, R::new(cx - 14.0, cell.y + 20.0, 28.0, 28.0));
+                }
+                let name = self.programs.get(p).map(|p| p.name.as_str()).unwrap_or("");
+                let ny = if dusk { cell.y + 66.0 } else { cell.y + 64.0 };
+                dc.cv.text(name, R::new(cell.x + 2.0, ny, cw - 4.0, 18.0), &f12, fg, Align::Center);
+                dc.hit(cell, h);
+            }
+            if self.programs.is_empty() {
+                dc.cv.text("Loading apps…", R::new(pad, y, inner, 30.0), &f13, fg2, Align::Left);
+            }
+            y += 2.0 * ch + gap + if dusk { 16.0 } else { 18.0 };
+            if dusk {
+                dc.cv.fill(R::new(pad, y - 4.0, inner, 1.0), hexa(0xffffff, 0.08));
+                y += 8.0;
+            }
+            dc.cv.text("RECENT", R::new(pad + if dusk { 12.0 } else { 0.0 }, y, 200.0, 16.0), &label, fg2, Align::Left);
+            y += 22.0;
+            let max_rows = ((foot_y - 14.0 - y) / 40.0).floor() as usize;
+            if self.settings.recent.is_empty() {
+                dc.cv.text("Apps you open will appear here", R::new(pad + 12.0, y, inner, 36.0), &f13, fg2, Align::Left);
+            }
+            for (i, rc) in self.settings.recent.iter().enumerate().take(max_rows) {
+                let r = R::new(pad, y, inner, 38.0);
+                let h = Hit::Recent(i);
+                if dc.hov(&h) || (dusk && i == 0) {
+                    dc.cv.fill_rr(r, if dusk { 12.0 } else { 10.0 }, if dc.hov(&h) { sel_bg } else { hexa(0xffffff, 0.05) });
+                }
+                self.draw_target_icon(dc, &rc.target, R::new(r.x + 10.0, r.y + 9.0, 20.0, 20.0));
+                let name = if rc.name.is_empty() { rc.target.rsplit('\\').next().unwrap_or("").to_string() } else { rc.name.clone() };
+                dc.cv.text(&name, R::new(r.x + 40.0, r.y, r.w - 150.0, r.h), &f13, fg, Align::Left);
+                dc.cv.text(&ago(rc.time), R::new(r.right() - 112.0, r.y, 100.0, r.h), &f13, fg2, Align::Right);
+                dc.hit(r, h);
+                y += 40.0;
+            }
+        }
+
+        // footer
+        if !dusk {
+            dc.cv.fill(R::new(pad, foot_y - 14.0, inner, 1.0), hexa(CALM_INK, 0.08));
+        }
+        let fy = foot_y + (foot_h - 32.0) / 2.0;
+        dc.cv.fill_circle(pad + 16.0, fy + 16.0, 16.0, accent);
+        let initial: String = self.user.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+        dc.cv.text(&initial, R::new(pad, fy, 32.0, 32.0), &Font::new(fam, 14.0, 600), if dusk { hex(DUSK_GROUND) } else { hex(CALM_PANEL) }, Align::Center);
+        dc.cv.text(&self.user, R::new(pad + 42.0, fy, 200.0, 32.0), &Font::new(fam, 13.0, 500), fg, Align::Left);
+        let bs = foot_h;
+        let pr = R::new(lw - pad - bs, foot_y, bs, bs);
+        let gr = R::new(pr.x - 8.0 - bs, foot_y, bs, bs);
+        for (r, h) in [(gr, Hit::SettingsBtn), (pr, Hit::ExitShell)] {
+            let base = if dusk { hexa(0xffffff, 0.06) } else { C { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } };
+            let c = if dc.hov(&h) { if dusk { hexa(0xffffff, 0.14) } else { hexa(CALM_INK, 0.08) } } else { base };
+            dc.cv.fill_rr(r, if dusk { 12.0 } else { 10.0 }, c);
+            if h == Hit::SettingsBtn {
+                glyph_gear(dc.cv, r.x + bs / 2.0, r.y + bs / 2.0, 8.0, fg);
+            } else {
+                glyph_power(dc.cv, r.x + bs / 2.0, r.y + bs / 2.0 + 1.0, 7.0, fg, 1.6);
+            }
+            dc.hit(r, h);
+        }
+    }
+
+    // =====================================================================
+    // Settings window
+
+    pub fn draw_settings(&self, dc: &mut Dc) {
+        dc.ui();
+        let t = self.settings.theme;
+        let fam = font_family(t);
+        let (lw, _lh) = dc.logical();
+        let accent = self.accent();
+        let (bg, fg, fg2, chip, chip_border, sel, sel_fg) = match t {
+            ThemeKind::Classic => (hex(0xece9d8), hex(0x000000), hex(0x444444), hex(0xffffff), hex(0x7f9db9), hex(0x316ac5), hex(0xffffff)),
+            ThemeKind::Calm => (hex(0xf8f6f1), hex(CALM_INK), hex(CALM_INK2), hex(CALM_GROUND), hexa(CALM_INK, 0.10), accent, hex(CALM_PANEL)),
+            ThemeKind::Dusk => (hex(0x1d2337), hex(DUSK_TEXT), hex(DUSK_TEXT2), hexa(0xffffff, 0.06), hexa(0xffffff, 0.10), accent, hex(DUSK_GROUND)),
+        };
+        let rad = if t == ThemeKind::Classic { 3.0 } else { 10.0 };
+        dc.cv.clear(bg);
+        dc.cv.text("Retro Shell", R::new(24.0, 14.0, 300.0, 30.0), &Font::new(fam, 18.0, 600), fg, Align::Left);
+        let lf = Font::new(fam, 12.0, 600);
+        let cf = Font::new(fam, 13.0, 400);
+        let mut y = 56.0;
+
+        let row = |dc: &mut Dc, y: f32, title: &str, chips: &[(String, Hit, bool)]| {
+            dc.cv.text(title, R::new(24.0, y, 300.0, 18.0), &lf, fg2, Align::Left);
+            let mut x = 24.0;
+            for (label, h, on) in chips {
+                let w = dc.cv.measure(label, &cf) + 28.0;
+                let r = R::new(x, y + 24.0, w, 32.0);
+                if *on {
+                    dc.cv.fill_rr(r, rad, sel);
+                } else {
+                    let c = if dc.hov(h) { chip.over(if t == ThemeKind::Dusk { hex(0x2a3150) } else { hex(0xdcd6ca) }) } else { chip };
+                    dc.cv.fill_rr(r, rad, c);
+                    dc.cv.stroke_rr(r, rad, chip_border, 1.0);
+                }
+                dc.cv.text(label, r, &cf, if *on { sel_fg } else { fg }, Align::Center);
+                dc.hit(r, h.clone());
+                x += w + 8.0;
+            }
+        };
+
+        let themes = [ThemeKind::Classic, ThemeKind::Calm, ThemeKind::Dusk];
+        let chips: Vec<_> = themes.iter().map(|k| (format!("{k:?}"), Hit::SetTheme(*k), *k == t)).collect();
+        row(dc, y, "THEME", &chips);
+        y += 72.0;
+        let sc = self.settings.scale;
+        let auto_label = if t == ThemeKind::Classic { "Auto (150%)".to_string() } else { format!("Auto ({}%)", (self.dpi * 100 / 96)) };
+        let mut chips = vec![(auto_label, Hit::SetScale(0), sc < 100)];
+        for v in [100, 125, 150, 175, 200] {
+            chips.push((format!("{v}%"), Hit::SetScale(v), sc == v));
+        }
+        row(dc, y, "SCALE", &chips);
+        y += 72.0;
+        let chips: Vec<_> = [IconSize::Small, IconSize::Medium, IconSize::Large]
+            .iter()
+            .map(|k| (format!("{k:?}"), Hit::SetIcon(*k), *k == self.settings.icon_size))
+            .collect();
+        row(dc, y, "DESKTOP ICONS", &chips);
+        y += 72.0;
+
+        dc.cv.text("ACCENT", R::new(24.0, y, 300.0, 18.0), &lf, fg2, Align::Left);
+        match t {
+            ThemeKind::Classic => {
+                dc.cv.text("Accent colours apply to the Calm and Dusk themes.", R::new(24.0, y + 24.0, lw - 48.0, 32.0), &cf, fg2, Align::Left);
+            }
+            _ => {
+                let (list, cur) = if t == ThemeKind::Calm { (CALM_ACCENTS, self.settings.accent_calm) } else { (DUSK_ACCENTS, self.settings.accent_dusk) };
+                for (i, c) in list.iter().enumerate() {
+                    let cx = 24.0 + 16.0 + i as f32 * 44.0;
+                    let cy = y + 24.0 + 16.0;
+                    if i == cur % 4 {
+                        dc.cv.stroke_circle(cx, cy, 16.0, fg, 2.0);
+                    }
+                    dc.cv.fill_circle(cx, cy, 12.0, hex(*c));
+                    dc.hit(R::new(cx - 16.0, cy - 16.0, 32.0, 32.0), Hit::SetAccent(i));
+                }
+            }
+        }
+        y += 72.0;
+        let on = self.settings.start_with_windows;
+        row(dc, y, "START WITH WINDOWS", &[("Off".into(), Hit::Autostart(false), !on), ("On".into(), Hit::Autostart(true), on)]);
+        y += 80.0;
+        dc.cv.fill(R::new(24.0, y - 8.0, lw - 48.0, 1.0), chip_border);
+        dc.cv.text_wrap(
+            "Ctrl+Win+T switches between Retro Shell and normal Windows.\nIf the taskbar is ever missing: run  retro-shell.exe --restore",
+            R::new(24.0, y, lw - 48.0 - 120.0, 44.0),
+            &Font::new(fam, 11.5, 400),
+            fg2,
+            Align::Left,
+        );
+        let er = R::new(lw - 24.0 - 110.0, y + 4.0, 110.0, 32.0);
+        let hov = dc.hov(&Hit::ExitShell);
+        dc.cv.fill_rr(er, rad, if hov { hex(0xc0392b) } else { hex(0xd9401f) });
+        dc.cv.text("Exit shell", er, &cf, hex(0xffffff), Align::Center);
+        dc.hit(er, Hit::ExitShell);
+    }
+}

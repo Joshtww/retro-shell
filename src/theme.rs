@@ -1,0 +1,106 @@
+//! Theme constants and the procedural (original) wallpapers.
+
+use crate::gfx::*;
+use crate::settings::ThemeKind;
+
+pub const CALM_ACCENTS: [u32; 4] = [0x6e8b77, 0x7a8fa6, 0xb07d62, 0x8a7fa0];
+pub const DUSK_ACCENTS: [u32; 4] = [0x9db4ff, 0x7fd1c7, 0xf2c27b, 0xe8a5b8];
+
+pub const CLASSIC_FONT: &str = "Tahoma|Verdana|Segoe UI";
+pub const CALM_FONT: &str = "Inter|Segoe UI Variable Text|Segoe UI";
+pub const DUSK_FONT: &str = "DM Sans|Segoe UI Variable Text|Segoe UI";
+
+pub const CALM_GROUND: u32 = 0xece7dd;
+pub const CALM_INK: u32 = 0x2b2f2c;
+pub const CALM_INK2: u32 = 0x4d524e;
+pub const CALM_PANEL: u32 = 0xfaf8f4;
+
+pub const DUSK_GROUND: u32 = 0x141a2a;
+pub const DUSK_PANEL: u32 = 0x1e2438;
+pub const DUSK_TEXT: u32 = 0xe8ebf3;
+pub const DUSK_TEXT2: u32 = 0xa9b1c6;
+
+pub fn font_family(t: ThemeKind) -> &'static str {
+    match t {
+        ThemeKind::Classic => CLASSIC_FONT,
+        ThemeKind::Calm => CALM_FONT,
+        ThemeKind::Dusk => DUSK_FONT,
+    }
+}
+
+/// Draw the wallpaper for a `w`×`h` pixel screen. The canvas transform must map
+/// screen pixels to the target (identity for the desktop window, a translation for bars).
+pub fn draw_wallpaper(cv: &Canvas, t: ThemeKind, accent: C, w: f32, h: f32, tx: f32, ty: f32) {
+    // Artwork is authored on a 1440×900 canvas and stretched (like SVG preserveAspectRatio=none).
+    let sx = w / 1440.0;
+    let sy = h / 900.0;
+    let m = windows_numerics::Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: tx, M32: ty };
+    unsafe { cv.rt.SetTransform(&m) };
+    let full = R::new(0.0, 0.0, 1440.0, 900.0);
+    match t {
+        ThemeKind::Classic => {
+            cv.grad(full, 0.0, (0.0, 0.0), (0.0, 900.0), &[(0.0, hex(0x245fd0)), (0.55, hex(0x7fb2ee)), (0.8, hex(0xf4d3a4))]);
+            // low sun
+            cv.fill_circle(1050.0, 560.0, 70.0, hexa(0xfff4d8, 0.9));
+            // violet mountain ranges
+            let far = Path::new()
+                .m(0.0, 600.0).l(180.0, 470.0).l(320.0, 560.0).l(520.0, 400.0).l(700.0, 540.0).l(880.0, 450.0)
+                .l(1080.0, 580.0).l(1260.0, 470.0).l(1440.0, 560.0).l(1440.0, 640.0).l(0.0, 640.0).z().done();
+            cv.fill_path(&far, hex(0x6e74c0));
+            let near = Path::new()
+                .m(0.0, 640.0).l(240.0, 540.0).l(420.0, 610.0).l(640.0, 520.0).l(860.0, 620.0).l(1100.0, 540.0)
+                .l(1300.0, 610.0).l(1440.0, 570.0).l(1440.0, 660.0).l(0.0, 660.0).z().done();
+            cv.fill_path(&near, hex(0x46509a));
+            // lake
+            cv.grad(R::new(0.0, 650.0, 1440.0, 250.0), 0.0, (0.0, 650.0), (0.0, 900.0), &[(0.0, hex(0x4f86cf)), (1.0, hex(0x1f4f9a))]);
+            cv.fill_rr(R::new(990.0, 670.0, 120.0, 4.0), 2.0, hexa(0xfff4d8, 0.6));
+            cv.fill_rr(R::new(1010.0, 690.0, 80.0, 3.0), 1.5, hexa(0xfff4d8, 0.45));
+            // green shore
+            let shore = Path::new()
+                .m(0.0, 760.0).q(260.0, 720.0, 520.0, 770.0).t(1040.0, 760.0).t(1440.0, 750.0)
+                .l(1440.0, 900.0).l(0.0, 900.0).z().done();
+            cv.fill_path(&shore, hex(0x2f7a4a));
+        }
+        ThemeKind::Calm => {
+            cv.fill(full, hex(CALM_GROUND));
+            cv.fill_circle(1120.0, 300.0, 120.0, hex(0xf5f0e6));
+            let d1 = Path::new()
+                .m(0.0, 560.0).c(240.0, 500.0, 420.0, 520.0, 640.0, 560.0).s(1100.0, 600.0, 1440.0, 520.0)
+                .l(1440.0, 900.0).l(0.0, 900.0).z().done();
+            cv.fill_path(&d1, hex(0xddd4c5));
+            let d2 = Path::new()
+                .m(0.0, 650.0).c(300.0, 600.0, 520.0, 640.0, 760.0, 670.0).s(1180.0, 660.0, 1440.0, 620.0)
+                .l(1440.0, 900.0).l(0.0, 900.0).z().done();
+            cv.fill_path(&d2, hex(0xcbc1b0));
+            let d3 = Path::new()
+                .m(0.0, 740.0).c(260.0, 710.0, 560.0, 760.0, 860.0, 750.0).s(1240.0, 720.0, 1440.0, 740.0)
+                .l(1440.0, 900.0).l(0.0, 900.0).z().done();
+            // accent at ~33 % over the sand below it
+            cv.fill_path(&d3, accent.with_a(0x55 as f32 / 255.0).over(hex(0xcbc1b0)));
+        }
+        ThemeKind::Dusk => {
+            cv.grad(full, 0.0, (0.0, 0.0), (0.0, 900.0), &[(0.0, hex(0x121726)), (0.6, hex(0x232c48)), (0.75, hex(0x3a3f62))]);
+            for (x, y, r, o) in [
+                (220.0, 120.0, 1.4, 0.7), (420.0, 70.0, 1.0, 0.6), (760.0, 150.0, 1.2, 0.5), (980.0, 90.0, 1.0, 0.7),
+                (1300.0, 200.0, 1.4, 0.5), (600.0, 260.0, 1.0, 0.4), (1180.0, 60.0, 1.1, 0.6), (120.0, 300.0, 1.0, 0.4),
+                (870.0, 320.0, 0.9, 0.35), (1380.0, 110.0, 1.0, 0.5), (300.0, 40.0, 0.9, 0.5), (1120.0, 340.0, 1.0, 0.3),
+            ] {
+                cv.fill_circle(x, y, r, hexa(0xffffff, o));
+            }
+            // crescent moon: disc minus offset disc (painted in local sky colour)
+            cv.fill_circle(1000.0, 250.0, 44.0, hexa(0xe9e6ff, 0.9));
+            cv.fill_circle(1018.0, 240.0, 40.0, hex(0x1a2035));
+            let m1 = Path::new()
+                .m(0.0, 640.0).l(200.0, 520.0).l(360.0, 600.0).l(560.0, 470.0).l(760.0, 590.0).l(940.0, 500.0)
+                .l(1160.0, 610.0).l(1320.0, 540.0).l(1440.0, 600.0).l(1440.0, 680.0).l(0.0, 680.0).z().done();
+            cv.fill_path(&m1, hex(0x262d4a));
+            let m2 = Path::new()
+                .m(0.0, 680.0).l(260.0, 600.0).l(480.0, 660.0).l(700.0, 590.0).l(960.0, 670.0).l(1200.0, 610.0)
+                .l(1440.0, 660.0).l(1440.0, 700.0).l(0.0, 700.0).z().done();
+            cv.fill_path(&m2, hex(0x1c2238));
+            cv.fill(R::new(0.0, 700.0, 1440.0, 200.0), hex(0x161c2e));
+            cv.fill_rr(R::new(960.0, 730.0, 90.0, 2.0), 1.0, hexa(0xe9e6ff, 0.35));
+            cv.fill_rr(R::new(975.0, 748.0, 60.0, 2.0), 1.0, hexa(0xe9e6ff, 0.25));
+        }
+    }
+}
