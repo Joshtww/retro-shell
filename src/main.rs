@@ -2,6 +2,7 @@
 
 mod app;
 mod draw;
+mod fullscreen;
 mod gfx;
 mod icons;
 mod monitors;

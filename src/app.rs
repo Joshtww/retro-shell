@@ -140,7 +140,8 @@ pub enum Cmd {
     Exit,
     LogOff,
     RedrawAll,
-    Fullscreen(usize, bool),
+    /// New fullscreen state per monitor: hide/show that monitor's bars.
+    Fullscreen(Vec<bool>),
     ResizeSettings(Option<(i32, i32)>),
     TrayEvent(u64, tray::Ev, i32, i32),
     TrayTip(Option<(String, RECT, bool, usize)>),
@@ -171,6 +172,8 @@ pub struct App {
     pub task_min: Vec<bool>,
     /// Monitor index of each entry of `tasks`.
     pub task_mon: Vec<usize>,
+    /// Fullscreen state per monitor as last applied (empty = unknown).
+    pub fs: Vec<bool>,
     pub programs: Vec<Program>,
     pub pins: Vec<usize>,
     pub desk_items: Vec<DesktopItem>,
@@ -414,6 +417,7 @@ pub fn run() -> i32 {
         last_fg: 0,
         task_min: vec![],
         task_mon: vec![],
+        fs: vec![],
         programs: vec![],
         pins: vec![],
         desk_items: programs::desktop_items(),
@@ -609,22 +613,7 @@ fn run_cmd(c: Cmd) {
                 let _ = ExitWindowsEx(EWX_LOGOFF, SHUTDOWN_REASON(0));
             }
         },
-        Cmd::Fullscreen(m, on) => {
-            let bars = with_app(|a| a.bars.clone()).unwrap_or_default();
-            for (b, _, _) in bars.into_iter().filter(|b| b.2 == m) {
-                unsafe {
-                    let _ = SetWindowPos(
-                        b,
-                        Some(if on { HWND_BOTTOM } else { HWND_TOPMOST }),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
-            }
-        }
+        Cmd::Fullscreen(fs) => apply_fullscreen(&fs),
     }
 }
 
@@ -744,6 +733,7 @@ fn relayout() {
         }
     }
     redraw_all();
+    recheck_fullscreen();
 }
 
 /// Register (once) and position our appbars. Never call this from inside an
@@ -799,7 +789,10 @@ fn toggle_shell() {
         }
         tray::stop();
         safety::restore_taskbar();
-        with_app(|a| a.shell_on = false);
+        with_app(|a| {
+            a.shell_on = false;
+            a.fs.clear();
+        });
         safety::log("shell OFF (normal Windows)");
     } else {
         safety::hide_taskbar();
@@ -820,6 +813,7 @@ fn toggle_shell() {
         safety::log("shell ON");
     }
     redraw_all();
+    recheck_fullscreen();
 }
 
 pub fn launcher_size(t: ThemeKind) -> (f32, f32) {
@@ -902,6 +896,40 @@ fn show_settings() {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Hide the bars of monitors showing a fullscreen window, show the others.
+fn apply_fullscreen(fs: &[bool]) {
+    let Some((bars, launcher_on_fs)) = with_app(|a| {
+        let lm = a.surfs.get(&key(a.launcher)).map_or(0, |s| s.mon);
+        (a.bars.clone(), a.launcher_visible && fs.get(lm).copied().unwrap_or(false))
+    }) else {
+        return;
+    };
+    if launcher_on_fs {
+        run_cmd(Cmd::HideLauncher);
+    }
+    for (b, _, m) in bars {
+        let full = fs.get(m).copied().unwrap_or(false);
+        unsafe {
+            if full {
+                let _ = ShowWindow(b, SW_HIDE);
+            } else if !IsWindowVisible(b).as_bool() {
+                let _ = SetWindowPos(b, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+        }
+    }
+}
+
+/// Bars were (re)shown by relayout/toggle: forget the applied state and
+/// apply the current one again.
+fn recheck_fullscreen() {
+    if let Some(Some(c)) = with_app(|a| {
+        a.fs.clear();
+        a.check_fullscreen()
+    }) {
+        run_cmd(c);
     }
 }
 
@@ -1136,6 +1164,20 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Re-detect fullscreen windows; a command when a monitor's state changed.
+    pub fn check_fullscreen(&mut self) -> Option<Cmd> {
+        if !self.shell_on {
+            return None;
+        }
+        let now = crate::fullscreen::detect(&self.mons);
+        if now == self.fs {
+            return None;
+        }
+        safety::log(&format!("fullscreen per monitor: {now:?}"));
+        self.fs = now.clone();
+        Some(Cmd::Fullscreen(now))
     }
 
     /// UI scale on monitor `m` (Classic: fixed unless overridden; else its DPI).
@@ -1460,6 +1502,16 @@ impl App {
                     self.refresh_tasks();
                     // foreground changes are when Explorer tends to re-raise its taskbar
                     tray::ensure_first();
+                    if let Some(c) = self.check_fullscreen() {
+                        return (Some(LRESULT(0)), vec![c]);
+                    }
+                } else if id == tasks::TIMER_FS {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), id);
+                    }
+                    if let Some(c) = self.check_fullscreen() {
+                        return (Some(LRESULT(0)), vec![c]);
+                    }
                 } else if id == TIMER_CLOCK {
                     let st = unsafe { GetLocalTime() };
                     if self.shell_on {
@@ -1470,6 +1522,7 @@ impl App {
                             self.redraw_tray_bars();
                         }
                     }
+                    let fs = self.check_fullscreen();
                     {
                         // cheap; also catches windows moved between monitors by keyboard
                         self.refresh_tasks();
@@ -1481,7 +1534,10 @@ impl App {
                     }
                     if st.wMinute != self.minute {
                         self.minute = st.wMinute;
-                        return (Some(LRESULT(0)), vec![Cmd::RedrawAll]);
+                        return (Some(LRESULT(0)), fs.into_iter().chain(Some(Cmd::RedrawAll)).collect());
+                    }
+                    if let Some(c) = fs {
+                        return (Some(LRESULT(0)), vec![c]);
                     }
                 }
                 (Some(LRESULT(0)), vec![])
@@ -1536,9 +1592,12 @@ impl App {
                         }
                         return (Some(LRESULT(0)), vec![]);
                     }
+                    // Explorer's hint: re-check with our own per-monitor detection.
                     ABN_FULLSCREENAPP => {
-                        let m = self.surfs.get(&h).map_or(0, |s| s.mon);
-                        return (Some(LRESULT(0)), vec![Cmd::Fullscreen(m, lp.0 != 0)]);
+                        unsafe {
+                            SetTimer(Some(self.ctrl), tasks::TIMER_FS, 50, None);
+                        }
+                        return (Some(LRESULT(0)), vec![]);
                     }
                     _ => {}
                 }

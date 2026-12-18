@@ -19,7 +19,7 @@ pub fn title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-fn is_cloaked(hwnd: HWND) -> bool {
+pub fn is_cloaked(hwnd: HWND) -> bool {
     let mut v: u32 = 0;
     unsafe {
         DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut v as *mut _ as *mut _, 4).is_ok() && v != 0
@@ -142,6 +142,8 @@ pub fn is_minimized(h: isize) -> bool {
 
 pub static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 pub const TIMER_TASKS: usize = 7;
+/// Armed by window moves/resizes: re-check fullscreen state only.
+pub const TIMER_FS: usize = 8;
 
 unsafe extern "system" fn win_event(
     _hook: HWINEVENTHOOK,
@@ -163,6 +165,28 @@ unsafe extern "system" fn win_event(
     }
 }
 
+/// Top-level windows moving or resizing (F11, a video going fullscreen...).
+unsafe extern "system" fn win_event_loc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() {
+        return;
+    }
+    if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CHILD.0 != 0 {
+        return;
+    }
+    let n = NOTIFY_HWND.load(Ordering::Relaxed);
+    if n != 0 {
+        SetTimer(Some(HWND(n as *mut _)), TIMER_FS, 100, None);
+    }
+}
+
 pub fn install_hooks() -> Vec<HWINEVENTHOOK> {
     let ranges = [
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
@@ -175,6 +199,17 @@ pub fn install_hooks() -> Vec<HWINEVENTHOOK> {
     ranges
         .iter()
         .map(|(a, b)| unsafe { SetWinEventHook(*a, *b, None, Some(win_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) })
+        .chain(std::iter::once(unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(win_event_loc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        }))
         .collect()
 }
 

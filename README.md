@@ -40,6 +40,12 @@ This produces `target\release\retro-shell.exe`, a single exe of about 600 KB. It
 - Scale follows each monitor's DPI, except Classic, which uses a fixed 150% by default.
 - Plugging a monitor in or out, or changing its scale, rebuilds the layout automatically.
 
+### Fullscreen apps
+
+- When a window covers a whole monitor (games, F11, fullscreen video), that monitor's bars hide. They come back as soon as it leaves fullscreen, closes, or another normal window is brought on top of it.
+- Detection is per monitor and our own. For each monitor, windows are checked from the top down: the first one that covers the monitor means fullscreen; a normal app window above it means not. Click-through overlays (Discord, GeForce) are ignored.
+- It re-checks on focus changes, on window moves and resizes, and once a second.
+
 ### Tray icons
 
 - Other apps' notification icons (Steam, Discord, Bluetooth...) show in the bar: Classic's blue tray, Calm's clock pill, Dusk's top bar. They appear on the primary monitor only.
@@ -81,13 +87,13 @@ How it hides the taskbar: it sets the taskbar's AppBar state to auto-hide, which
 | `src/gfx.rs` | small Direct2D/DirectWrite wrapper |
 | `src/icons.rs` | async icon extraction (worker threads, never on the UI thread) |
 | `src/monitors.rs` | display enumeration (primary first) and window → monitor lookup |
+| `src/fullscreen.rs` | per-monitor fullscreen detection |
 | `src/tray.rs` | notification area host: owns a `Shell_TrayWnd`, forwards to Explorer, sends clicks to apps |
 | `src/tasks.rs` | Alt-Tab-style window list with WinEvent hooks |
 | `src/programs.rs` | Start Menu and AppsFolder scan, search, launching, desktop items |
 
 ## Known gaps (Stage 2)
 
-- **Fullscreen apps:** basic only. On `ABN_FULLSCREENAPP` the bars drop below the fullscreen window.
 - **Show desktop (Win+D):** our bar can be briefly hidden during the minimize-all animation.
 - **Desktop:** icons can't be dragged or rearranged, there is no file context menu, and the desktop doesn't watch the folder (use Refresh).
 - **Launcher:** the pinned apps are a fixed default set and can't be edited yet.
