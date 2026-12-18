@@ -204,7 +204,7 @@ pub struct DesktopItem {
     pub icon_src: String,
 }
 
-pub fn desktop_items() -> Vec<DesktopItem> {
+pub fn desktop_items(sort: crate::settings::DeskSort) -> Vec<DesktopItem> {
     let mut v = vec![
         DesktopItem {
             name: "This PC".into(),
@@ -240,9 +240,46 @@ pub fn desktop_items() -> Vec<DesktopItem> {
             files.push(DesktopItem { name, target: t.clone(), icon_src: t });
         }
     }
-    files.sort_by_key(|d| d.name.to_lowercase());
+    sort_items(&mut files, sort);
     v.extend(files);
     v
+}
+
+/// Sort desktop files as Explorer does: folders first for Size and Item type,
+/// newest first for Date modified, name as the tie-break.
+fn sort_items(files: &mut [DesktopItem], sort: crate::settings::DeskSort) {
+    use crate::settings::DeskSort;
+    struct K {
+        dir: bool,
+        len: u64,
+        ext: String,
+        mtime: std::time::SystemTime,
+        name: String,
+    }
+    let key = |d: &DesktopItem| {
+        let m = std::fs::metadata(&d.target).ok();
+        let p = Path::new(&d.target);
+        K {
+            dir: m.as_ref().is_some_and(|m| m.is_dir()),
+            len: m.as_ref().map(|m| m.len()).unwrap_or(0),
+            ext: p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase(),
+            mtime: m.and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH),
+            name: d.name.to_lowercase(),
+        }
+    };
+    let mut keyed: Vec<(K, DesktopItem)> = files.iter().map(|d| (key(d), d.clone())).collect();
+    keyed.sort_by(|(a, _), (b, _)| {
+        let by = match sort {
+            DeskSort::Name => std::cmp::Ordering::Equal,
+            DeskSort::Size => b.dir.cmp(&a.dir).then(a.len.cmp(&b.len)),
+            DeskSort::Type => b.dir.cmp(&a.dir).then(a.ext.cmp(&b.ext)),
+            DeskSort::Modified => b.mtime.cmp(&a.mtime),
+        };
+        by.then_with(|| a.name.cmp(&b.name))
+    });
+    for (slot, (_, d)) in files.iter_mut().zip(keyed) {
+        *slot = d;
+    }
 }
 
 fn is_hidden(p: &Path) -> bool {

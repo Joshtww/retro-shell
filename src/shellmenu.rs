@@ -172,7 +172,15 @@ const OURS: u32 = 0x8000;
 /// The desktop background menu: Explorer's (New, Paste, Paste shortcut,
 /// Undo, display/personalize entries...) followed by the caller's own entries
 /// (`ours`, id 0 = separator). `desktop_dir` is where New/Paste create items.
-pub fn show_background(owner: HWND, x: i32, y: i32, ours: &[(u32, &str)], desktop_dir: &str) -> BgPick {
+/// One entry the caller puts above Explorer's: a plain item (`subs` empty)
+/// or a submenu of (id, text, checked).
+pub struct TopItem {
+    pub id: u32,
+    pub text: String,
+    pub subs: Vec<(u32, String, bool)>,
+}
+
+pub fn show_background(owner: HWND, x: i32, y: i32, top: &[TopItem], ours: &[(u32, &str)], desktop_dir: &str) -> BgPick {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return BgPick::None };
         let cm: Option<IContextMenu> = SHGetDesktopFolder()
@@ -181,6 +189,29 @@ pub fn show_background(owner: HWND, x: i32, y: i32, ours: &[(u32, &str)], deskto
             .filter(|cm| cm.QueryContextMenu(menu, 0, FIRST, LAST, CMF_NORMAL).is_ok());
         if cm.is_some() && GetMenuItemCount(Some(menu)) > 0 {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        // ours on top (View, Sort by, Refresh), as in Explorer's desktop menu
+        if !top.is_empty() {
+            let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        for t in top.iter().rev() {
+            let text: Vec<u16> = t.text.encode_utf16().chain(Some(0)).collect();
+            if t.subs.is_empty() {
+                let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, (OURS + t.id) as usize, PCWSTR(text.as_ptr()));
+                continue;
+            }
+            let Ok(sub) = CreatePopupMenu() else { continue };
+            for (id, s, checked) in &t.subs {
+                if *id == 0 {
+                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+                    continue;
+                }
+                let st: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+                let f = if *checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+                let _ = AppendMenuW(sub, f, (OURS + id) as usize, PCWSTR(st.as_ptr()));
+            }
+            // the submenu is destroyed with `menu`
+            let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_POPUP | MF_STRING, sub.0 as usize, PCWSTR(text.as_ptr()));
         }
         for (id, text) in ours {
             if *id == 0 {

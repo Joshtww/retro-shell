@@ -2,6 +2,16 @@ use serde::{Deserialize, Serialize};
 use windows::core::*;
 use windows::Win32::System::Registry::*;
 
+/// Order of desktop icons (desktop menu > Sort by).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeskSort {
+    #[default]
+    Name,
+    Size,
+    Type,
+    Modified,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeKind {
     Classic,
@@ -36,6 +46,9 @@ pub struct Settings {
     pub pins: Option<Vec<String>>,
     /// Tray icons hidden behind the arrow at the tray's left end.
     pub tray_collapsed: bool,
+    pub desk_sort: DeskSort,
+    /// Desktop menu > View > Show desktop icons, unticked.
+    pub desk_icons_hidden: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,6 +71,8 @@ impl Default for Settings {
             desk_pos: Default::default(),
             pins: None,
             tray_collapsed: false,
+            desk_sort: DeskSort::Name,
+            desk_icons_hidden: false,
         }
     }
 }

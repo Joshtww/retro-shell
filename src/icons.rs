@@ -72,7 +72,22 @@ fn worker(rx: Arc<Mutex<Receiver<Key>>>) {
         };
         let raw = unsafe {
             match &key {
-                Key::Path(p, s) => load_path(p, *s),
+                // Shell items (This PC especially) sometimes fail right after
+                // start-up; a failure is cached for good, so try a few times.
+                Key::Path(p, s) => {
+                    let mut raw = load_path(p, *s);
+                    for n in 1..=3 {
+                        if raw.is_some() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(300 * n));
+                        raw = load_path(p, *s);
+                    }
+                    if raw.is_none() {
+                        crate::safety::log(&format!("icons: no icon for {p} ({s} px)"));
+                    }
+                    raw
+                }
                 Key::Window(h, s) => load_window(HWND(*h as *mut _), *s),
             }
         };

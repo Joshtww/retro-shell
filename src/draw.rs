@@ -277,6 +277,9 @@ impl App {
         let cols = (((xmax - x0 + 6.0) / (cell_w + 6.0)).floor() as usize).max(1);
         let g = DeskGrid { x0, y0, cw: cell_w + 6.0, ch: cell_h, rows, cols };
         self.desk_grid.set(g);
+        if self.settings.desk_icons_hidden {
+            return;
+        }
         let slots = self.desk_slots(&g);
         let drag = self.drag.as_ref().filter(|d| d.active && d.idx < self.desk_items.len());
         for (i, it) in self.desk_items.iter().enumerate() {

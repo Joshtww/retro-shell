@@ -29,7 +29,7 @@ use crate::icons::{self, Icon};
 use crate::monitors::{self, Mon};
 use crate::programs::{self, DesktopItem, Program};
 use crate::safety;
-use crate::settings::{self, IconSize, Settings, ThemeKind};
+use crate::settings::{self, DeskSort, IconSize, Settings, ThemeKind};
 use crate::shellmenu;
 use crate::{deskwatch, rename};
 use crate::tasks::{self, Task};
@@ -472,6 +472,7 @@ pub fn run() -> i32 {
 
     let settings = Settings::load();
     let tray_collapsed = settings.tray_collapsed;
+    let desk_sort = settings.desk_sort;
     let mons = monitors::enumerate();
     let dpi = mons[0].dpi;
     let scale = settings.effective_scale(dpi);
@@ -526,7 +527,7 @@ pub fn run() -> i32 {
         rereg_tries: 0,
         programs: vec![],
         pins: vec![],
-        desk_items: programs::desktop_items(),
+        desk_items: programs::desktop_items(desk_sort),
         desk_sel: None,
         desk_grid: Cell::new(DeskGrid::default()),
         drag: None,
@@ -730,7 +731,8 @@ fn run_cmd(c: Cmd) {
         Cmd::DeskBgMenu(x, y) => {
             let Some(ctrl) = with_app(|a| a.ctrl) else { return };
             let dir = programs::known_folder(&FOLDERID_Desktop).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            match shellmenu::show_background(ctrl, x, y, SHELL_ITEMS, &dir) {
+            let Some(top) = with_app(|a| desk_top_items(&a.settings)) else { return };
+            match shellmenu::show_background(ctrl, x, y, &top, DESK_ITEMS, &dir) {
                 shellmenu::BgPick::Ours(id) => shell_action(id),
                 shellmenu::BgPick::Shell(verb) => {
                     safety::log(&format!("desktop background menu: '{verb}'"));
@@ -1324,11 +1326,41 @@ fn tray_overflow(x: i32, y: i32) {
 const SHELL_ITEMS: &[(u32, &str)] = &[
     (1, "Retro Shell settings…"),
     (2, "Refresh desktop"),
-    (5, "Arrange icons by name"),
     (0, ""),
     (3, "Back to Windows (Ctrl+Win+T)"),
     (4, "Exit Retro Shell"),
 ];
+
+/// Our entries at the end of the desktop background menu (View, Sort by and
+/// Refresh go on top: desk_top_items).
+const DESK_ITEMS: &[(u32, &str)] = &[
+    (1, "Retro Shell settings…"),
+    (0, ""),
+    (3, "Back to Windows (Ctrl+Win+T)"),
+    (4, "Exit Retro Shell"),
+];
+
+const VIEW_SIZES: [(u32, IconSize, &str); 3] =
+    [(101, IconSize::Large, "Large icons"), (102, IconSize::Medium, "Medium icons"), (103, IconSize::Small, "Small icons")];
+const SORTS: [(u32, DeskSort, &str); 4] = [
+    (111, DeskSort::Name, "Name"),
+    (112, DeskSort::Size, "Size"),
+    (113, DeskSort::Type, "Item type"),
+    (114, DeskSort::Modified, "Date modified"),
+];
+
+fn desk_top_items(s: &Settings) -> Vec<shellmenu::TopItem> {
+    let mut view: Vec<(u32, String, bool)> =
+        VIEW_SIZES.iter().map(|(id, k, t)| (*id, t.to_string(), *k == s.icon_size)).collect();
+    view.push((0, String::new(), false));
+    view.push((104, "Show desktop icons".into(), !s.desk_icons_hidden));
+    let sort = SORTS.iter().map(|(id, k, t)| (*id, t.to_string(), *k == s.desk_sort)).collect();
+    vec![
+        shellmenu::TopItem { id: 0, text: "View".into(), subs: view },
+        shellmenu::TopItem { id: 0, text: "Sort by".into(), subs: sort },
+        shellmenu::TopItem { id: 2, text: "Refresh".into(), subs: vec![] },
+    ]
+}
 
 fn shell_menu(x: i32, y: i32) {
     shell_action(popup(SHELL_ITEMS, x, y));
@@ -1338,15 +1370,37 @@ fn shell_action(id: u32) {
     match id {
         1 => run_cmd(Cmd::ShowSettings),
         2 => {
-            with_app(|a| a.desk_items = programs::desktop_items());
+            with_app(|a| a.desk_items = programs::desktop_items(a.settings.desk_sort));
             redraw_all();
         }
         3 => run_cmd(Cmd::ToggleShell),
         4 => run_cmd(Cmd::Exit),
-        5 => {
+        101..=103 => {
+            let size = VIEW_SIZES.iter().find(|v| v.0 == id).map(|v| v.1);
             with_app(|a| {
+                a.settings.icon_size = size.unwrap_or(IconSize::Medium);
+                a.settings.save();
+            });
+            redraw_all();
+        }
+        104 => {
+            with_app(|a| {
+                a.settings.desk_icons_hidden = !a.settings.desk_icons_hidden;
+                a.desk_sel = None;
+                a.settings.save();
+            });
+            redraw_all();
+        }
+        111..=114 => {
+            // sorting lays the icons out afresh, forgetting dragged positions (as Explorer)
+            let sort = SORTS.iter().find(|v| v.0 == id).map(|v| v.1).unwrap_or_default();
+            with_app(|a| {
+                a.settings.desk_sort = sort;
                 a.settings.desk_pos.clear();
                 a.settings.save();
+                a.desk_items = programs::desktop_items(sort);
+                a.desk_sel = None;
+                safety::log(&format!("desktop: sorted by {sort:?}"));
             });
             redraw_all();
         }
@@ -1879,7 +1933,7 @@ impl App {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), id);
                     }
-                    let items = programs::desktop_items();
+                    let items = programs::desktop_items(self.settings.desk_sort);
                     let same = items.len() == self.desk_items.len()
                         && items.iter().zip(&self.desk_items).all(|(a, b)| a.target == b.target && a.name == b.name);
                     if same {
