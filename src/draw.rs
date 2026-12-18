@@ -296,7 +296,11 @@ impl App {
             ThemeKind::Dusk => lw - 40.0 - 280.0 - 24.0,
         };
         let cols = (((xmax - x0 + 6.0) / (cell_w + 6.0)).floor() as usize).max(1);
-        let g = DeskGrid { x0, y0, cw: cell_w + 6.0, ch: cell_h, rows, cols };
+        // spread what's left over between the columns and rows, so the last
+        // ones reach the edge margins (no dead strip at the right / bottom)
+        let cw = if cols > 1 { (xmax - x0 - cell_w) / (cols - 1) as f32 } else { cell_w + 6.0 };
+        let ch = if rows > 1 { (ymax - y0 - cell_h) / (rows - 1) as f32 } else { cell_h };
+        let g = DeskGrid { x0, y0, cw: cw.max(cell_w + 6.0), ch: ch.max(cell_h), rows, cols };
         self.desk_grid.set(g);
         if self.settings.desk_icons_hidden {
             return;
