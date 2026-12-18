@@ -22,6 +22,12 @@ struct State {
     path: PathBuf,
     /// Extension the label hides (".lnk", ".url"...), kept on rename.
     hidden_ext: String,
+    /// Label centre x, top, and the box's min/max width and height (screen px).
+    cx: i32,
+    top: i32,
+    min_w: i32,
+    max_w: i32,
+    h: i32,
 }
 
 thread_local! {
@@ -53,10 +59,11 @@ pub fn begin(label: RECT, path: &str, shown: &str, hidden_ext: &str, scale: f32)
             RegisterClassW(&wc);
             REGISTERED.set(true);
         }
+        // starts as wide as the icon's label; fit() grows it with the text
         let lw = label.right - label.left;
-        let w = lw.max((220.0 * scale) as i32);
+        let w = lw;
         let h = (24.0 * scale) as i32;
-        let x = label.left + (lw - w) / 2;
+        let x = label.left;
         let Ok(frame) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             w!("RetroShellRename"),
@@ -118,8 +125,20 @@ pub fn begin(label: RECT, path: &str, shown: &str, hidden_ext: &str, scale: f32)
         };
         SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
         ST.with(|s| {
-            *s.borrow_mut() = Some(State { frame, edit, font, path: PathBuf::from(path), hidden_ext: hidden_ext.to_string() })
+            *s.borrow_mut() = Some(State {
+                frame,
+                edit,
+                font,
+                path: PathBuf::from(path),
+                hidden_ext: hidden_ext.to_string(),
+                cx: label.left + lw / 2,
+                top: label.top,
+                min_w: lw,
+                max_w: lw * 3,
+                h,
+            })
         });
+        fit();
         let _ = ShowWindow(frame, SW_SHOW);
         // same activation path as the launcher (Alt tap when Windows refuses)
         crate::tasks::activate(frame.0 as isize);
@@ -127,6 +146,36 @@ pub fn begin(label: RECT, path: &str, shown: &str, hidden_ext: &str, scale: f32)
         let fg = GetForegroundWindow() == frame;
         safety::log(&format!("rename: box open for {path} (foreground: {fg})"));
     }
+}
+
+/// Size the box to its text (label width .. 3 label widths), centred on the label.
+fn fit() {
+    ST.with(|s| {
+        let s = s.borrow();
+        let Some(st) = s.as_ref() else { return };
+        unsafe {
+            let mut buf = [0u16; 260];
+            let n = GetWindowTextW(st.edit, &mut buf) as usize;
+            let dc = GetDC(Some(st.edit));
+            let old = SelectObject(dc, st.font.into());
+            let mut size = SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, &buf[..n], &mut size);
+            SelectObject(dc, old);
+            ReleaseDC(Some(st.edit), dc);
+            // border + edit margins + room for the caret
+            let w = (size.cx + st.h).clamp(st.min_w, st.max_w);
+            // centred on the label, but kept inside its monitor (first/last column)
+            let mut x = st.cx - w / 2;
+            let mon = MonitorFromPoint(POINT { x: st.cx, y: st.top }, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let (l, r) = (mi.rcWork.left + 4, mi.rcWork.right - 4);
+                x = x.min(r - w).max(l);
+            }
+            let _ = SetWindowPos(st.frame, None, x, st.top, w, st.h, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(st.edit, None, 2, 2, w - 6, st.h - 6, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    });
 }
 
 /// Close the box; with `commit`, rename the file to the typed name.
@@ -172,6 +221,11 @@ fn error(msg: &str) {
 }
 
 extern "system" fn frame_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // EN_CHANGE from the edit: grow or shrink with the text
+    if msg == WM_COMMAND && (wp.0 >> 16) as u32 == 0x0300 {
+        fit();
+        return LRESULT(0);
+    }
     if msg == WM_ACTIVATE && (wp.0 & 0xffff) as u32 == WA_INACTIVE {
         // clicked elsewhere: keep the name typed so far, as Explorer does
         if ST.with(|s| s.borrow().as_ref().is_some_and(|st| st.frame == hwnd)) {
