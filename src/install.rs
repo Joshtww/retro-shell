@@ -184,9 +184,9 @@ fn register_with(exe: &std::path::Path) {
     }
 }
 
-/// `--uninstall` (from Settings > Apps).
-pub fn uninstall() {
-    if ask("Uninstall Retro Shell?\n\nYour normal Windows taskbar comes back.", MB_YESNO | MB_ICONQUESTION) != IDYES {
+/// `--uninstall` (from Settings > Apps). `quiet`: no questions, settings kept.
+pub fn uninstall(quiet: bool) {
+    if !quiet && ask("Uninstall Retro Shell?\n\nYour normal Windows taskbar comes back.", MB_YESNO | MB_ICONQUESTION) != IDYES {
         return;
     }
     stop_running();
@@ -198,7 +198,7 @@ pub fn uninstall() {
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_KEY);
     }
-    let keep = ask("Keep your Retro Shell settings (theme, pins, icon positions) in case you install it again?", MB_YESNO | MB_ICONQUESTION) == IDYES;
+    let keep = quiet || ask("Keep your Retro Shell settings (theme, pins, icon positions) in case you install it again?", MB_YESNO | MB_ICONQUESTION) == IDYES;
     crate::safety::log("uninstalled");
     // this exe (and maybe the data folder's watchdog copy) can't delete itself
     // while running: a hidden cmd does it a moment after we exit
@@ -208,5 +208,7 @@ pub fn uninstall() {
         cmd.push_str(&format!(" & rmdir /s /q \"{}\"", crate::safety::data_dir().display()));
     }
     let _ = std::process::Command::new("cmd").raw_arg(format!("/c {cmd}")).creation_flags(0x0800_0000).spawn();
-    ask("Retro Shell has been uninstalled.", MB_OK | MB_ICONINFORMATION);
+    if !quiet {
+        ask("Retro Shell has been uninstalled.", MB_OK | MB_ICONINFORMATION);
+    }
 }

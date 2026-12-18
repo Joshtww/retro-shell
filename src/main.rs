@@ -76,7 +76,7 @@ fn main() {
             return;
         }
         Some("--uninstall") => {
-            install::uninstall();
+            install::uninstall(args.iter().any(|a| a == "--quiet"));
             return;
         }
         Some("--release-keygen") => {
