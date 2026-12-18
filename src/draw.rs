@@ -1427,7 +1427,7 @@ impl App {
         row(dc, y, "THEME", &chips);
         y += 72.0;
         let sc = self.settings.scale;
-        let auto_label = if t == ThemeKind::Classic { "Auto (150%)".to_string() } else { format!("Auto ({}%)", (self.dpi * 100 / 96)) };
+        let auto_label = if t == ThemeKind::Classic { "Auto (100%)".to_string() } else { format!("Auto ({}%)", (self.dpi * 100 / 96)) };
         let mut chips = vec![(auto_label, Hit::SetScale(0), sc < 100)];
         for v in [100, 125, 150, 175, 200] {
             chips.push((format!("{v}%"), Hit::SetScale(v), sc == v));

@@ -52,7 +52,7 @@ fn main() {
         }
         Some("--watchdog") => {
             if let Some(pid) = args.get(2).and_then(|p| p.parse().ok()) {
-                safety::run_watchdog(pid);
+                safety::run_watchdog(pid, args.get(3).map(std::path::PathBuf::from));
             }
             return;
         }

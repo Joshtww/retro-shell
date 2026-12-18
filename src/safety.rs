@@ -238,19 +238,24 @@ pub fn spawn_watchdog() {
     if !fresh {
         log("watchdog copy failed; using main exe");
     }
+    let main = exe.as_os_str().to_owned();
     let target = if fresh { wd } else { exe };
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     let pid = std::process::id().to_string();
     let r = std::process::Command::new(&target)
-        .args(["--watchdog", &pid])
+        .arg("--watchdog")
+        .arg(&pid)
+        .arg(&main)
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
         .spawn();
     let r = match r {
         Ok(c) => Ok(c),
         Err(_) => std::process::Command::new(&target)
-            .args(["--watchdog", &pid])
+            .arg("--watchdog")
+            .arg(&pid)
+            .arg(&main)
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
             .spawn(),
     };
@@ -260,9 +265,15 @@ pub fn spawn_watchdog() {
     }
 }
 
-pub fn run_watchdog(parent: u32) {
+/// Waits for the shell (`parent`) to end. The taskbar is always restored
+/// first; then, if the shell did not exit on purpose (it was killed, e.g. by
+/// an app update that closed everything it had started, or it crashed), the
+/// shell `main` is started again, like Explorer comes back. At most
+/// `MAX_RESTARTS` times in `RESTART_WINDOW` seconds, so a shell that keeps
+/// failing leaves the Windows taskbar in place.
+pub fn run_watchdog(parent: u32, main: Option<PathBuf>) {
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, parent) else {
+        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, parent) else {
             log("watchdog: cannot open parent; restoring now");
             if !other_instance_running() {
                 restore_taskbar();
@@ -270,6 +281,8 @@ pub fn run_watchdog(parent: u32) {
             return;
         };
         WaitForSingleObject(h, INFINITE);
+        let mut code = 0u32;
+        let _ = GetExitCodeProcess(h, &mut code);
         let _ = CloseHandle(h);
         // Give a restarting instance a moment to claim the mutex.
         std::thread::sleep(std::time::Duration::from_millis(400));
@@ -277,9 +290,65 @@ pub fn run_watchdog(parent: u32) {
             log("watchdog: parent gone, but another instance is running; no restore");
             return;
         }
-        if taskbar_hidden_flag() {
+        let killed = taskbar_hidden_flag();
+        if killed {
             log("watchdog: parent died without restoring -> restoring taskbar");
         }
         restore_taskbar();
+        if !(killed || code != 0) {
+            return; // exited on purpose
+        }
+        if GetSystemMetrics(SM_SHUTTINGDOWN) != 0 {
+            log("watchdog: Windows is shutting down; no restart");
+            return;
+        }
+        let Some(main) = main.filter(|m| m.exists()) else { return };
+        if !may_restart() {
+            log("watchdog: shell keeps dying; leaving the Windows taskbar");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        if other_instance_running() {
+            return;
+        }
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let dir = main.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+        let r = std::process::Command::new(&main)
+            .current_dir(&dir)
+            .creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB)
+            .spawn()
+            .or_else(|_| std::process::Command::new(&main).current_dir(&dir).creation_flags(DETACHED_PROCESS).spawn());
+        match r {
+            Ok(c) => log(&format!("watchdog: shell ended (exit code {code:#x}) -> restarted, pid {}", c.id())),
+            Err(e) => log(&format!("watchdog: restart failed: {e}")),
+        }
     }
+}
+
+const MAX_RESTARTS: usize = 3;
+const RESTART_WINDOW: u64 = 300;
+
+/// Records this restart; false when there were already `MAX_RESTARTS`
+/// within the last `RESTART_WINDOW` seconds.
+fn may_restart() -> bool {
+    let path = data_dir().join("restarts.txt");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut times: Vec<u64> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .filter(|t| now.saturating_sub(*t) < RESTART_WINDOW)
+        .collect();
+    if times.len() >= MAX_RESTARTS {
+        return false;
+    }
+    times.push(now);
+    let text: Vec<String> = times.iter().map(|t| t.to_string()).collect();
+    let _ = std::fs::write(&path, text.join("\n"));
+    true
 }

@@ -41,7 +41,7 @@ pub enum IconSize {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeKind,
-    /// Percent. 0 = automatic (Classic: 150 %, others: follow monitor DPI).
+    /// Percent. 0 = automatic (Classic: 100 %, others: follow monitor DPI).
     pub scale: u32,
     pub icon_size: IconSize,
     /// Index into the theme's accent list.
@@ -79,7 +79,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: ThemeKind::Classic,
-            scale: 0,
+            scale: 100,
             icon_size: IconSize::Medium,
             accent_calm: 0,
             accent_dusk: 0,
@@ -123,7 +123,7 @@ impl Settings {
             return self.scale.min(200) as f32 / 100.0;
         }
         match self.theme {
-            ThemeKind::Classic => 1.5,
+            ThemeKind::Classic => 1.0,
             _ => (dpi as f32 / 96.0).max(1.0),
         }
     }
