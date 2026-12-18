@@ -116,6 +116,47 @@ unsafe fn invoke(cm: &IContextMenu, owner: HWND, off: usize, x: i32, y: i32, dir
     let _ = cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
 }
 
+/// Run Explorer's `verb` (e.g. "delete") on `parse_name`, as its context menu
+/// would, dialogs included. `shift` passes Shift (Delete: skip the Recycle Bin).
+pub fn run_verb(owner: HWND, parse_name: &str, verb: &str, shift: bool) -> bool {
+    unsafe {
+        let name: Vec<u16> = parse_name.encode_utf16().chain(Some(0)).collect();
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        if SHParseDisplayName(PCWSTR(name.as_ptr()), None, &mut pidl, 0, None).is_err() {
+            return false;
+        }
+        let ok = (|| {
+            let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+            let folder: IShellFolder = SHBindToParent(pidl, Some(&mut child)).ok()?;
+            let cm: IContextMenu = folder.GetUIObjectOf(owner, &[child as *const _], None).ok()?;
+            // some handlers only accept a verb after building their menu
+            let menu = CreatePopupMenu().ok()?;
+            let _ = cm.QueryContextMenu(menu, 0, FIRST, LAST, CMF_NORMAL);
+            let a: Vec<u8> = verb.bytes().chain(Some(0)).collect();
+            let w: Vec<u16> = verb.encode_utf16().chain(Some(0)).collect();
+            let mut mask = CMIC_MASK_UNICODE_;
+            if shift {
+                mask |= 0x1000_0000; // CMIC_MASK_SHIFT_DOWN
+            }
+            let info = CMINVOKECOMMANDINFOEX {
+                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                fMask: mask,
+                hwnd: owner,
+                lpVerb: PCSTR(a.as_ptr()),
+                lpVerbW: PCWSTR(w.as_ptr()),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            let r = cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
+            let _ = DestroyMenu(menu);
+            r.ok()
+        })()
+        .is_some();
+        CoTaskMemFree(Some(pidl as *const _));
+        ok
+    }
+}
+
 /// What was chosen in the desktop background menu.
 pub enum BgPick {
     /// One of the caller's own entries (its id).

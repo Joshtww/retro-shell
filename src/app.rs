@@ -202,6 +202,8 @@ pub enum Cmd {
     Rename(usize),
     /// Explorer's context menu of desktop item .0 at screen x/y.
     DeskMenu(usize, i32, i32),
+    /// Delete a desktop item through Explorer (true: Shift held, skip the Recycle Bin).
+    DeskDelete(usize, bool),
     /// Windows on monitor .0 that did not fit in its bar, as a menu.
     TaskOverflow(usize, i32, i32),
 }
@@ -736,6 +738,13 @@ fn run_cmd(c: Cmd) {
                 }
                 shellmenu::BgPick::None => {}
             }
+        }
+        Cmd::DeskDelete(i, shift) => {
+            let Some((ctrl, name)) = with_app(|a| (a.ctrl, a.desk_items.get(i).map(|d| d.icon_src.clone()))) else { return };
+            let Some(name) = name else { return };
+            let ok = shellmenu::run_verb(ctrl, &name, "delete", shift);
+            safety::log(&format!("desktop: delete{} {name} -> {ok}", if shift { " (shift)" } else { "" }));
+            // the item's removal arrives through deskwatch
         }
         Cmd::Rename(i) => {
             match with_app(|a| a.rename_target(i)) {
@@ -2205,7 +2214,19 @@ impl App {
                 }
                 (None, vec![])
             }
-            WM_MOUSEACTIVATE if kind == Kind::Desktop || kind == Kind::Tip || matches!(kind, Kind::Bar(_)) => {
+            WM_KEYDOWN if kind == Kind::Desktop => {
+                let shift = unsafe { GetKeyState(0x10) } < 0;
+                let cmds = match (wp.0 as u16, self.desk_sel) {
+                    (0x71, Some(i)) => vec![Cmd::Rename(i)],          // F2
+                    (0x2E, Some(i)) => vec![Cmd::DeskDelete(i, shift)], // Delete
+                    _ => vec![],
+                };
+                (Some(LRESULT(0)), cmds)
+            }
+            // The desktop takes focus when clicked (for F2/Delete), as Explorer's
+            // does; WM_WINDOWPOSCHANGING keeps it right above Progman.
+            WM_MOUSEACTIVATE if kind == Kind::Desktop => (Some(LRESULT(MA_ACTIVATE as isize)), vec![]),
+            WM_MOUSEACTIVATE if kind == Kind::Tip || matches!(kind, Kind::Bar(_)) => {
                 (Some(LRESULT(MA_NOACTIVATE as isize)), vec![])
             }
             WM_CLOSE if kind == Kind::Settings => {

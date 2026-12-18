@@ -35,6 +35,7 @@ This produces `target\release\retro-shell.exe`, a single exe of about 600 KB. It
 - Right-click a desktop icon for Explorer's own menu of that item (Open, Cut, Copy, Rename, Delete, Properties, Send to, apps' entries…; Shift+right-click adds extended verbs).
 - **Rename** opens a box over the icon's label with the name selected (without its extension). Enter or clicking elsewhere renames; Esc cancels. Shortcuts keep their hidden `.lnk`/`.url`. Items on the Public desktop need admin rights to rename, and the box then shows Windows' error.
 - Right-click empty desktop for Explorer's desktop menu (New, Paste, Paste shortcut, Undo, Display settings, Personalize, apps' entries) followed by ours: Settings, Refresh desktop, Arrange icons by name (forgets dragged positions), Back to Windows and Exit. An item made with New opens straight in the rename box. Right-clicking Start shows only our entries.
+- Keys on a selected icon: **F2** renames, **Delete** moves it to the Recycle Bin, **Shift+Delete** deletes it permanently (both with Windows' usual confirmation, if you have it on).
 - The desktop watches both Desktop folders (yours and Public): files added, removed or renamed by any app appear within a moment.
 - Gear icon (tray or launcher): opens Settings, with Theme, Scale, Desktop icon size, Accent and Start with Windows. Settings are saved to `%LOCALAPPDATA%\RetroShell\settings.json`.
 
@@ -112,5 +113,5 @@ If Explorer drops the space it reserves for our bars (seen now and then after Ct
 
 ## Known gaps (Stage 2)
 
-- **Desktop:** Explorer's View and Sort by submenus are missing from the background menu (they belong to Explorer's own folder view). There is no F2 or Delete key on a selected icon: use its menu.
+- **Desktop:** Explorer's View and Sort by submenus are missing from the background menu (they belong to Explorer's own folder view).
 - **Launcher:** pins can't be reordered by dragging (use the menu).
