@@ -34,9 +34,12 @@ use crate::tasks::{self, Task};
 pub const WM_APPBAR: u32 = WM_APP + 1;
 pub const WM_PROGRAMS: u32 = WM_APP + 2;
 pub const WM_REPAINT: u32 = WM_APP + 3;
+pub const WM_EXIT_REQ: u32 = WM_APP + 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const HOTKEY_TOGGLE: i32 = 1;
 const TIMER_CLOCK: usize = 1;
+const TIMER_ICONS: usize = 2;
+const TIMER_PLACE: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
@@ -141,6 +144,7 @@ pub struct App {
     pub tasks: Vec<Task>,
     pub task_icons: RefCell<HashMap<isize, Option<Rc<Icon>>>>,
     pub last_fg: isize,
+    pub task_min: Vec<bool>,
     pub programs: Vec<Program>,
     pub pins: Vec<usize>,
     pub desk_items: Vec<DesktopItem>,
@@ -153,7 +157,9 @@ pub struct App {
     pub list_rows: Cell<usize>,
     pub launcher_visible: bool,
     pub launcher_hidden_at: Instant,
+    pub last_toggle: Instant,
     pub hooks: Vec<HWINEVENTHOOK>,
+    pub registered: std::collections::HashSet<isize>,
     pub minute: u16,
     pub user: String,
 }
@@ -162,6 +168,7 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
+pub static PANIC_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PROGRAMS: Mutex<Option<Vec<Program>>> = Mutex::new(None);
 
 fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
@@ -250,7 +257,7 @@ fn appbar_remove(h: HWND) {
     }
 }
 
-fn appbar_place(h: HWND, edge: u32, px: i32, screen: (i32, i32)) {
+fn appbar_place(h: HWND, edge: u32, px: i32, screen: (i32, i32), force: bool) {
     unsafe {
         let mut abd = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -268,6 +275,11 @@ fn appbar_place(h: HWND, edge: u32, px: i32, screen: (i32, i32)) {
         fix(&mut abd.rc);
         SHAppBarMessage(ABM_QUERYPOS, &mut abd);
         fix(&mut abd.rc);
+        let mut cur = RECT::default();
+        let _ = GetWindowRect(h, &mut cur);
+        if cur == abd.rc && !force {
+            return; // already there: no SETPOS, so no notification ping-pong
+        }
         SHAppBarMessage(ABM_SETPOS, &mut abd);
         let rc = abd.rc;
         let _ = SetWindowPos(
@@ -345,6 +357,7 @@ pub fn run() -> i32 {
     );
     round_corners(launcher);
     tasks::NOTIFY_HWND.store(key(ctrl), std::sync::atomic::Ordering::Relaxed);
+    icons::NOTIFY.store(key(ctrl), std::sync::atomic::Ordering::Relaxed);
 
     let mut surfs = HashMap::new();
     for (h, k) in [(ctrl, Kind::Controller), (desktop, Kind::Desktop), (launcher, Kind::Launcher)] {
@@ -367,6 +380,7 @@ pub fn run() -> i32 {
         tasks: vec![],
         task_icons: RefCell::new(HashMap::new()),
         last_fg: 0,
+        task_min: vec![],
         programs: vec![],
         pins: vec![],
         desk_items: programs::desktop_items(),
@@ -379,7 +393,9 @@ pub fn run() -> i32 {
         list_rows: Cell::new(10),
         launcher_visible: false,
         launcher_hidden_at: Instant::now(),
+        last_toggle: Instant::now() - std::time::Duration::from_secs(5),
         hooks: tasks::install_hooks(),
+        registered: Default::default(),
         minute: st.wMinute,
         user: std::env::var("USERNAME").unwrap_or_else(|_| "User".into()),
     };
@@ -414,8 +430,14 @@ pub fn run() -> i32 {
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if std::env::var_os("RS_TRACE").is_some() {
+                safety::log(&format!("loop 0x{:x} hwnd={:x}", msg.message, msg.hwnd.0 as usize));
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            if std::env::var_os("RS_TRACE").is_some() {
+                safety::log("loop done");
+            }
         }
     }
     shutdown();
@@ -430,7 +452,7 @@ fn shutdown() {
     .unwrap_or_default();
     tasks::remove_hooks(&hooks);
     for b in bars {
-        appbar_remove(b);
+        unregister_bar(b);
     }
     safety::restore_taskbar();
     safety::log("normal exit: taskbar restored");
@@ -476,8 +498,18 @@ fn run_cmd(c: Cmd) {
         Cmd::TaskMenu(h, x, y) => task_menu(h, x, y),
         Cmd::ShellMenu(x, y) => shell_menu(x, y),
         Cmd::ToggleLauncher => {
-            let (vis, recently) = with_app(|a| (a.launcher_visible, a.launcher_hidden_at.elapsed().as_millis() < 250))
-                .unwrap_or((false, false));
+            let Some((vis, recently, bounce)) = with_app(|a| {
+                let bounce = a.last_toggle.elapsed().as_millis() < 350;
+                if !bounce {
+                    a.last_toggle = Instant::now();
+                }
+                (a.launcher_visible, a.launcher_hidden_at.elapsed().as_millis() < 250, bounce)
+            }) else {
+                return;
+            };
+            if bounce {
+                return;
+            }
             if vis {
                 run_cmd(Cmd::HideLauncher);
             } else if !recently {
@@ -567,7 +599,7 @@ fn relayout() {
     };
     run_cmd(Cmd::HideLauncher);
     for h in old {
-        appbar_remove(h);
+        unregister_bar(h);
         unsafe {
             let _ = DestroyWindow(h);
         }
@@ -616,15 +648,36 @@ fn relayout() {
     redraw_all();
 }
 
+/// Register (once) and position our appbars. Never call this from inside an
+/// appbar notification: ABN_POSCHANGED is deferred through TIMER_PLACE, because
+/// calling SHAppBarMessage re-entrantly deadlocks with Explorer.
 fn place_bars() {
-    let Some((bars, scale, screen, on)) = with_app(|a| (a.bars.clone(), a.scale, a.screen, a.shell_on)) else { return };
+    let Some((bars, scale, screen, on, newly)) = with_app(|a| {
+        let newly: Vec<HWND> = a.bars.iter().map(|b| b.0).filter(|h| !a.registered.contains(&key(*h))).collect();
+        for h in &newly {
+            a.registered.insert(key(*h));
+        }
+        (a.bars.clone(), a.scale, a.screen, a.shell_on, newly)
+    }) else {
+        return;
+    };
     if !on {
         return;
     }
     for (h, r) in bars {
         let (edge, th) = r.spec();
-        appbar_new(h);
-        appbar_place(h, edge, (th * scale).round() as i32, screen);
+        let fresh = newly.contains(&h);
+        if fresh {
+            appbar_new(h);
+        }
+        appbar_place(h, edge, (th * scale).round() as i32, screen, fresh);
+    }
+}
+
+fn unregister_bar(h: HWND) {
+    let was = with_app(|a| a.registered.remove(&key(h))).unwrap_or(false);
+    if was {
+        appbar_remove(h);
     }
 }
 
@@ -635,7 +688,7 @@ fn toggle_shell() {
         unsafe {
             for (b, _) in &bars {
                 let _ = ShowWindow(*b, SW_HIDE);
-                appbar_remove(*b);
+                unregister_bar(*b);
             }
             let _ = ShowWindow(desktop, SW_HIDE);
         }
@@ -790,6 +843,16 @@ fn shell_menu(x: i32, y: i32) {
     }
 }
 
+struct SlowGuard(Instant, isize);
+impl Drop for SlowGuard {
+    fn drop(&mut self) {
+        let ms = self.0.elapsed().as_millis();
+        if ms > 150 {
+            safety::log(&format!("slow paint of {:x}: {ms} ms", self.1));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 impl App {
@@ -818,6 +881,9 @@ impl App {
 
     pub fn refresh_tasks(&mut self) {
         let changed = tasks::refresh(&mut self.tasks);
+        if changed {
+            safety::log(&format!("tasks: {}", self.tasks.iter().map(|t| t.title.chars().take(12).collect::<String>()).collect::<Vec<_>>().join(" | ")));
+        }
         let fg = tasks::foreground();
         let mut fg_changed = false;
         if self.tasks.iter().any(|t| t.hwnd == fg) && fg != self.last_fg {
@@ -827,8 +893,22 @@ impl App {
             self.last_fg = 0;
             fg_changed = true;
         }
+        let mins: Vec<bool> = self.tasks.iter().map(|t| tasks::is_minimized(t.hwnd)).collect();
+        if mins != self.task_min {
+            self.task_min = mins;
+            fg_changed = true;
+        }
         let live: Vec<isize> = self.tasks.iter().map(|t| t.hwnd).collect();
-        self.task_icons.borrow_mut().retain(|k, _| live.contains(k));
+        self.task_icons.borrow_mut().retain(|k, _| {
+            let keep = live.contains(k);
+            if !keep {
+                icons::forget_window(*k);
+            }
+            keep
+        });
+        for h in &live {
+            self.task_icons.borrow_mut().entry(*h).or_insert(None);
+        }
         if changed || fg_changed {
             for (b, _) in &self.bars {
                 unsafe {
@@ -839,12 +919,7 @@ impl App {
     }
 
     pub fn task_icon(&self, h: isize) -> Option<Rc<Icon>> {
-        if let Some(v) = self.task_icons.borrow().get(&h) {
-            return v.clone();
-        }
-        let ic = icons::for_window(hw(h), if self.scale > 1.2 { 48 } else { 32 });
-        self.task_icons.borrow_mut().insert(h, ic.clone());
-        ic
+        icons::for_window(h, if self.scale > 1.2 { 48 } else { 32 })
     }
 
     pub fn is_fg(&self, h: isize) -> bool {
@@ -852,6 +927,8 @@ impl App {
     }
 
     fn paint(&mut self, h: isize) {
+        let t0 = Instant::now();
+        let _guard = SlowGuard(t0, h);
         let Some(mut s) = self.surfs.remove(&h) else { return };
         if s.cv.is_none() {
             s.cv = Canvas::new(s.hwnd);
@@ -887,9 +964,9 @@ impl App {
         s.hits.iter().rev().find(|(r, _)| r.contains(lx, ly)).map(|(_, h)| h.clone())
     }
 
-    fn set_hover(&mut self, h: isize, hit: Option<Hit>) {
+    fn set_hover(&mut self, h: isize, hit: Option<Hit>, track: bool) {
         if let Some(s) = self.surfs.get_mut(&h) {
-            if !s.tracking {
+            if track && !s.tracking {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -1087,6 +1164,18 @@ impl App {
             }
             WM_TIMER if kind == Kind::Controller => {
                 let id = wp.0;
+                if id == TIMER_PLACE {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), id);
+                    }
+                    return (Some(LRESULT(0)), vec![Cmd::PlaceBars]);
+                }
+                if id == TIMER_ICONS {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), id);
+                    }
+                    return (Some(LRESULT(0)), vec![Cmd::RedrawAll]);
+                }
                 if id == tasks::TIMER_TASKS {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), id);
@@ -1100,6 +1189,11 @@ impl App {
                     if st.wSecond % 3 == 0 {
                         self.refresh_tasks();
                     }
+                    if PANIC_TEST.load(std::sync::atomic::Ordering::Relaxed)
+                        && self.launcher_hidden_at.elapsed().as_secs() >= 4
+                    {
+                        panic!("--panic-test: deliberate panic inside the window procedure");
+                    }
                     if st.wMinute != self.minute {
                         self.minute = st.wMinute;
                         return (Some(LRESULT(0)), vec![Cmd::RedrawAll]);
@@ -1108,6 +1202,13 @@ impl App {
                 (Some(LRESULT(0)), vec![])
             }
             WM_HOTKEY if kind == Kind::Controller => (Some(LRESULT(0)), vec![Cmd::ToggleShell]),
+            icons::WM_ICONS_READY if kind == Kind::Controller => {
+                unsafe {
+                    SetTimer(Some(hwnd), TIMER_ICONS, 50, None);
+                }
+                (Some(LRESULT(0)), vec![])
+            }
+            WM_EXIT_REQ if kind == Kind::Controller => (Some(LRESULT(0)), vec![Cmd::Exit]),
             WM_PROGRAMS => {
                 if let Some(p) = PROGRAMS.lock().unwrap().take() {
                     self.pins = programs::default_pins(&p);
@@ -1119,7 +1220,12 @@ impl App {
             WM_DISPLAYCHANGE if kind == Kind::Controller => (Some(LRESULT(0)), vec![Cmd::Relayout]),
             WM_APPBAR => {
                 match wp.0 as u32 {
-                    ABN_POSCHANGED => return (Some(LRESULT(0)), vec![Cmd::PlaceBars]),
+                    ABN_POSCHANGED => {
+                        unsafe {
+                            SetTimer(Some(self.ctrl), TIMER_PLACE, 300, None);
+                        }
+                        return (Some(LRESULT(0)), vec![]);
+                    }
                     ABN_FULLSCREENAPP => return (Some(LRESULT(0)), vec![Cmd::Fullscreen(lp.0 != 0)]),
                     _ => {}
                 }
@@ -1127,23 +1233,21 @@ impl App {
             }
             WM_MOUSEMOVE => {
                 let hit = self.hit_at(h, x, y);
-                self.set_hover(h, hit);
+                self.set_hover(h, hit, true);
                 (Some(LRESULT(0)), vec![])
             }
             WM_MOUSELEAVE => {
+                // Never re-arm TrackMouseEvent here: with the cursor outside it
+                // posts WM_MOUSELEAVE again at once (endless loop starving timers).
                 if let Some(s) = self.surfs.get_mut(&h) {
                     s.tracking = false;
                 }
-                self.set_hover(h, None);
-                if let Some(s) = self.surfs.get_mut(&h) {
-                    s.tracking = false;
-                }
+                self.set_hover(h, None, false);
                 (Some(LRESULT(0)), vec![])
             }
             WM_LBUTTONDOWN => {
                 let hit = self.hit_at(h, x, y);
                 let cmds = match hit {
-                    Some(Hit::Start) => vec![Cmd::ToggleLauncher],
                     Some(Hit::DeskIcon(i)) => {
                         self.desk_sel = Some(i);
                         vec![Cmd::HideLauncher, Cmd::RedrawAll]
@@ -1158,7 +1262,7 @@ impl App {
             }
             WM_LBUTTONUP => {
                 let cmds = match self.hit_at(h, x, y) {
-                    Some(Hit::Start) | Some(Hit::DeskIcon(_)) | Some(Hit::Background) | None => vec![],
+                    Some(Hit::DeskIcon(_)) | Some(Hit::Background) | None => vec![],
                     Some(hit) => self.click(hwnd, hit, false, x, y),
                 };
                 (Some(LRESULT(0)), cmds)
@@ -1255,7 +1359,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             return LRESULT(0);
         }
-        match with_app(|a| a.handle(hwnd, msg, wp, lp)) {
+        let trace = std::env::var_os("RS_TRACE").is_some();
+        if trace { safety::log(&format!("> 0x{msg:x} wp={}", wp.0)); }
+        let rr = with_app(|a| a.handle(hwnd, msg, wp, lp));
+        if trace { safety::log(&format!("< 0x{msg:x}")); }
+        match rr {
             Some((res, cmds)) => {
                 run_cmds(cmds);
                 if let Some(r) = res {
@@ -1263,6 +1371,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
             }
             None => {
+                static BUSY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = BUSY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 20 || n % 500 == 0 {
+                    safety::log(&format!("app busy: msg 0x{msg:x} dropped (#{n})"));
+                }
                 if msg == WM_PAINT {
                     // App busy (re-entrant call): repaint shortly.
                     let _ = PostMessageW(Some(hwnd), WM_REPAINT, WPARAM(0), LPARAM(0));

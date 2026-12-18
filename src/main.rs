@@ -31,14 +31,31 @@ fn main() {
             safety::cli_restore();
             return;
         }
+        Some("--exit") => {
+            // Ask a running instance to exit cleanly (restores the taskbar).
+            unsafe {
+                if let Ok(h) = FindWindowW(w!("RetroShellCtrl"), PCWSTR::null()) {
+                    let _ = PostMessageW(Some(h), app::WM_EXIT_REQ, WPARAM(0), LPARAM(0));
+                }
+            }
+            return;
+        }
         Some("--watchdog") => {
             if let Some(pid) = args.get(2).and_then(|p| p.parse().ok()) {
                 safety::run_watchdog(pid);
             }
             return;
         }
+        Some("--list-tasks") => {
+            let mut v = Vec::new();
+            tasks::refresh(&mut v);
+            for t in v {
+                println!("{:>10} {}", t.hwnd, t.title);
+            }
+            return;
+        }
         Some("--help") | Some("-h") => {
-            println!("retro-shell [--restore]\n  Ctrl+Win+T toggles shell / normal Windows.\n  --restore  bring the Windows taskbar back and exit.");
+            println!("retro-shell [--restore | --exit]\n  Ctrl+Win+T toggles shell / normal Windows.\n  --restore  bring the Windows taskbar back and exit.");
             return;
         }
         _ => {}
@@ -71,6 +88,9 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
+    if args.iter().any(|a| a == "--panic-test") {
+        app::PANIC_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     safety::log("start");
     safety::spawn_watchdog();
 

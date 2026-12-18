@@ -16,7 +16,6 @@ pub const CALM_INK2: u32 = 0x4d524e;
 pub const CALM_PANEL: u32 = 0xfaf8f4;
 
 pub const DUSK_GROUND: u32 = 0x141a2a;
-pub const DUSK_PANEL: u32 = 0x1e2438;
 pub const DUSK_TEXT: u32 = 0xe8ebf3;
 pub const DUSK_TEXT2: u32 = 0xa9b1c6;
 

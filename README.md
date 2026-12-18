@@ -1,0 +1,76 @@
+# Retro Shell (Stage 1 MVP)
+
+A personal retro desktop shell for Windows 11. It hides the Windows taskbar and draws its own desktop, taskbar/dock and launcher with Direct2D. It ships three original themes: **Classic** (XP-inspired), **Calm** (light) and **Dusk** (dark). All artwork is drawn procedurally and is original. App and file icons are the system's real icons.
+
+## Build
+
+```powershell
+cargo build --release
+```
+
+This produces `target\release\retro-shell.exe`, a single exe of about 600 KB. It needs Rust stable with the MSVC toolchain.
+
+## Run
+
+```powershell
+.\target\release\retro-shell.exe
+```
+
+| Command | What it does |
+|---|---|
+| `retro-shell.exe` | Start the shell. Only one instance runs at a time. |
+| `retro-shell.exe --exit` | Ask the running shell to exit cleanly. |
+| `retro-shell.exe --restore` | Bring the Windows taskbar back and exit. Does nothing if a shell is running. |
+| `retro-shell.exe --list-tasks` | Print the windows the taskbar would show (debugging). |
+
+### Hotkeys and mouse
+
+- **Ctrl+Win+T** switches between Retro Shell and normal Windows.
+- Taskbar or dock button: click to activate the window. Click the active one to minimize it. Right-click for Minimize/Restore and Close window.
+- Start / launcher: type to search, use ↑/↓ and Enter to launch, and Esc to close.
+- Desktop: click to select, double-click to open. Right-click (or right-click Start) opens a menu with Settings, Refresh, Back to Windows and Exit.
+- Gear icon (tray or launcher): opens Settings, with Theme, Scale, Desktop icon size, Accent and Start with Windows. Settings are saved to `%LOCALAPPDATA%\RetroShell\settings.json`.
+
+## Getting the taskbar back (safety)
+
+The real taskbar is restored on all of these:
+
+- normal exit (`Exit shell`, `--exit`)
+- the Ctrl+Win+T toggle
+- a panic, through the panic hook
+- Ctrl+C or the console closing, when run from a console
+- `WM_ENDSESSION` (logoff or shutdown)
+- the process being killed (`taskkill /f`): a watchdog copy (`%LOCALAPPDATA%\RetroShell\retro-shell-watchdog.exe`) waits on the shell process and restores the taskbar. Its exe name is different, so `taskkill /im retro-shell.exe` does not kill it too.
+- a power cut or a killed watchdog: while the taskbar is hidden, a `RunOnce` entry runs `--restore` at the next logon. The next launch of the shell also restores any stale state first.
+
+If the taskbar is ever missing, run this:
+
+```powershell
+& "C:\dev\retro-shell\target\release\retro-shell.exe" --restore
+```
+
+If you can't run it, fix it by hand. Press **Win+R**, run `explorer.exe`, open **Settings → Personalization → Taskbar → Taskbar behaviors** and untick **Automatically hide the taskbar**. If needed, restart Explorer from Task Manager.
+
+How it hides the taskbar: it sets the taskbar's AppBar state to auto-hide, which frees the work area, and hides `Shell_TrayWnd` and `Shell_SecondaryTrayWnd`. The original state is kept in `%LOCALAPPDATA%\RetroShell\restore-state.txt` until it is restored. A log is written to `%LOCALAPPDATA%\RetroShell\retro-shell.log`. Set `RS_TRACE=1` to trace every message.
+
+## Code map
+
+| File | Contents |
+|---|---|
+| `src/safety.rs` | hide/restore, watchdog, RunOnce, `--restore` |
+| `src/app.rs` | windows, message handling, AppBars, launcher/settings logic, hotkey |
+| `src/draw.rs` | all theme rendering (taskbar/dock/top bar, launchers, desktop, settings) |
+| `src/theme.rs` | palettes and the procedural wallpapers |
+| `src/gfx.rs` | small Direct2D/DirectWrite wrapper |
+| `src/icons.rs` | async icon extraction (worker threads, never on the UI thread) |
+| `src/tasks.rs` | Alt-Tab-style window list with WinEvent hooks |
+| `src/programs.rs` | Start Menu and AppsFolder scan, search, launching, desktop items |
+
+## Known gaps (Stage 2)
+
+- **Multi-monitor:** the shell covers the primary monitor only. Secondary-monitor taskbars are hidden, so windows there are reachable only from the primary taskbar.
+- **Tray icons of other apps:** not shown. The tray has only our clock and settings.
+- **Fullscreen apps:** basic only. On `ABN_FULLSCREENAPP` the bars drop below the fullscreen window.
+- **Show desktop (Win+D):** our bar can be briefly hidden during the minimize-all animation.
+- **Desktop:** icons can't be dragged or rearranged, there is no file context menu, and the desktop doesn't watch the folder (use Refresh).
+- **Launcher:** the pinned apps are a fixed default set and can't be edited yet.

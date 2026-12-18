@@ -165,6 +165,11 @@ pub fn search(progs: &[Program], q: &str) -> Vec<usize> {
 pub fn launch(target: &str) -> bool {
     unsafe {
         let wt: Vec<u16> = target.encode_utf16().chain(Some(0)).collect();
+        if target.starts_with("shell:") {
+            // Shell namespaces (Store apps, known folders) open reliably via explorer.exe.
+            let r = ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(wt.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+            return r.0 as isize > 32;
+        }
         let r = ShellExecuteW(None, w!("open"), PCWSTR(wt.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
         if r.0 as isize > 32 {
             return true;

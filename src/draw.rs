@@ -243,7 +243,8 @@ impl App {
                 let greet = match st.wHour {
                     5..=11 => "Good morning",
                     12..=17 => "Good afternoon",
-                    _ => "Good evening",
+                    18..=22 => "Good evening",
+                    _ => "Good night",
                 };
                 dc.cv.text(greet, R::new(lw - 48.0 - 600.0, lh - 48.0 - 90.0, 600.0, 60.0), &Font::new(fam, 48.0, 300), hex(DUSK_TEXT), Align::Right);
                 dc.cv.text(&long_date(&st), R::new(lw - 48.0 - 600.0, lh - 48.0 - 26.0, 600.0, 24.0), &Font::new(fam, 16.0, 400), hex(DUSK_TEXT2), Align::Right);

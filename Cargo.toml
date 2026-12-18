@@ -38,6 +38,7 @@ features = [
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_Storage_FileSystem",
   "Win32_Security",
+  "Win32_Storage_EnhancedStorage",
   "Win32_System_Shutdown",
   "Win32_System_WindowsProgramming",
 ]

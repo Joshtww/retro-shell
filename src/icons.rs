@@ -1,9 +1,15 @@
-//! Real shell icons -> premultiplied BGRA buffers (device independent, cached).
+//! Real shell icons -> premultiplied BGRA buffers.
+//!
+//! Icon extraction (IShellItemImageFactory, WM_GETICON...) can block or pump
+//! messages, so it never runs on the UI thread: requests go to a small worker
+//! pool, results land in a shared cache and the UI is asked to repaint.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -20,22 +26,116 @@ pub struct Icon {
     pub px: Vec<u8>,
 }
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-thread_local! {
-    static CACHE: RefCell<HashMap<String, Option<Rc<Icon>>>> = RefCell::new(HashMap::new());
+struct Raw {
+    w: u32,
+    h: u32,
+    px: Vec<u8>,
 }
 
-fn make(w: u32, h: u32, mut px: Vec<u8>, premultiplied: bool) -> Rc<Icon> {
-    if !premultiplied {
-        for p in px.chunks_exact_mut(4) {
-            let a = p[3] as u32;
-            p[0] = (p[0] as u32 * a / 255) as u8;
-            p[1] = (p[1] as u32 * a / 255) as u8;
-            p[2] = (p[2] as u32 * a / 255) as u8;
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Window that receives WM_ICONS_READY when results arrive.
+pub static NOTIFY: AtomicIsize = AtomicIsize::new(0);
+pub const WM_ICONS_READY: u32 = WM_APP + 10;
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum Key {
+    Path(String, u32),
+    Window(isize, u32),
+}
+
+struct Shared {
+    tx: Mutex<Sender<Key>>,
+    done: Mutex<HashMap<Key, Option<Raw>>>,
+}
+
+fn shared() -> &'static Shared {
+    static S: OnceLock<Shared> = OnceLock::new();
+    S.get_or_init(|| {
+        let (tx, rx) = channel::<Key>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..3 {
+            let rx = rx.clone();
+            std::thread::spawn(move || worker(rx));
+        }
+        Shared { tx: Mutex::new(tx), done: Mutex::new(HashMap::new()) }
+    })
+}
+
+fn worker(rx: Arc<Mutex<Receiver<Key>>>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    loop {
+        let key = match rx.lock().unwrap().recv() {
+            Ok(k) => k,
+            Err(_) => return,
+        };
+        let raw = unsafe {
+            match &key {
+                Key::Path(p, s) => load_path(p, *s),
+                Key::Window(h, s) => load_window(HWND(*h as *mut _), *s),
+            }
+        };
+        shared().done.lock().unwrap().insert(key, raw);
+        let n = NOTIFY.load(Ordering::Relaxed);
+        if n != 0 {
+            unsafe {
+                // Coalesced: the UI repaints once per burst via a short timer.
+                let _ = PostMessageW(Some(HWND(n as *mut _)), WM_ICONS_READY, WPARAM(0), LPARAM(0));
+            }
         }
     }
-    Rc::new(Icon { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), w, h, px })
+}
+
+thread_local! {
+    static READY: RefCell<HashMap<Key, Option<Rc<Icon>>>> = RefCell::new(HashMap::new());
+    static PENDING: RefCell<HashSet<Key>> = RefCell::new(HashSet::new());
+}
+
+fn get(key: Key) -> Option<Rc<Icon>> {
+    if let Some(v) = READY.with(|r| r.borrow().get(&key).cloned()) {
+        return v;
+    }
+    // Finished by a worker?
+    let raw = shared().done.lock().unwrap().remove(&key);
+    if let Some(raw) = raw {
+        let icon = raw.map(|r| Rc::new(Icon { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), w: r.w, h: r.h, px: r.px }));
+        READY.with(|r| r.borrow_mut().insert(key.clone(), icon.clone()));
+        PENDING.with(|p| p.borrow_mut().remove(&key));
+        return icon;
+    }
+    let first = PENDING.with(|p| p.borrow_mut().insert(key.clone()));
+    if first {
+        let _ = shared().tx.lock().unwrap().send(key);
+    }
+    None
+}
+
+/// Icon of a file system path or shell parsing name. Returns None until loaded.
+pub fn for_path(path: &str, size: u32) -> Option<Rc<Icon>> {
+    get(Key::Path(path.to_string(), size))
+}
+
+/// Icon for a top-level window. Returns None until loaded.
+pub fn for_window(hwnd: isize, size: u32) -> Option<Rc<Icon>> {
+    get(Key::Window(hwnd, size))
+}
+
+/// Forget a window's icon (window closed).
+pub fn forget_window(hwnd: isize) {
+    READY.with(|r| r.borrow_mut().retain(|k, _| !matches!(k, Key::Window(h, _) if *h == hwnd)));
+}
+
+// ---- extraction (worker threads) ------------------------------------------
+
+fn premultiply(mut px: Vec<u8>) -> Vec<u8> {
+    for p in px.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        p[0] = (p[0] as u32 * a / 255) as u8;
+        p[1] = (p[1] as u32 * a / 255) as u8;
+        p[2] = (p[2] as u32 * a / 255) as u8;
+    }
+    px
 }
 
 unsafe fn hbitmap_pixels(hbm: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
@@ -66,18 +166,7 @@ unsafe fn hbitmap_pixels(hbm: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, px))
 }
 
-/// Icon of a file system path or shell parsing name (e.g. "shell:AppsFolder\\..." or "::{CLSID}").
-pub fn for_path(path: &str, size: u32) -> Option<Rc<Icon>> {
-    let key = format!("{path}|{size}");
-    if let Some(v) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
-        return v;
-    }
-    let r = unsafe { load_path(path, size) };
-    CACHE.with(|c| c.borrow_mut().insert(key, r.clone()));
-    r
-}
-
-unsafe fn load_path(path: &str, size: u32) -> Option<Rc<Icon>> {
+unsafe fn load_path(path: &str, size: u32) -> Option<Raw> {
     let w: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
     let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
     let hbm = f
@@ -85,32 +174,20 @@ unsafe fn load_path(path: &str, size: u32) -> Option<Rc<Icon>> {
         .ok()?;
     let r = hbitmap_pixels(hbm);
     let _ = DeleteObject(HGDIOBJ(hbm.0));
-    let (w, h, px) = r?;
-    // Shell bitmaps are usually premultiplied; detect straight alpha.
-    let straight = px.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]);
-    let all_zero_alpha = px.chunks_exact(4).all(|p| p[3] == 0);
-    let mut px = px;
-    if all_zero_alpha {
+    let (w, h, mut px) = r?;
+    if px.chunks_exact(4).all(|p| p[3] == 0) {
         for p in px.chunks_exact_mut(4) {
             p[3] = 255;
         }
+        return Some(Raw { w, h, px });
     }
-    Some(make(w, h, px, !straight || all_zero_alpha))
+    // Shell bitmaps are usually premultiplied; detect straight alpha.
+    let straight = px.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]);
+    Some(Raw { w, h, px: if straight { premultiply(px) } else { px } })
 }
 
-fn wic() -> Option<IWICImagingFactory> {
-    thread_local! { static W: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) }; }
-    W.with(|w| {
-        let mut w = w.borrow_mut();
-        if w.is_none() {
-            *w = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() };
-        }
-        w.clone()
-    })
-}
-
-unsafe fn hicon_pixels(hi: HICON) -> Option<Rc<Icon>> {
-    let f = wic()?;
+unsafe fn hicon_pixels(hi: HICON) -> Option<Raw> {
+    let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
     let b = f.CreateBitmapFromHICON(hi).ok()?;
     let conv = f.CreateFormatConverter().ok()?;
     conv.Initialize(&b, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
@@ -119,7 +196,7 @@ unsafe fn hicon_pixels(hi: HICON) -> Option<Rc<Icon>> {
     conv.GetSize(&mut w, &mut h).ok()?;
     let mut px = vec![0u8; (w * h * 4) as usize];
     conv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
-    Some(make(w, h, px, true))
+    Some(Raw { w, h, px })
 }
 
 pub fn process_path(hwnd: HWND) -> Option<String> {
@@ -139,59 +216,83 @@ pub fn process_path(hwnd: HWND) -> Option<String> {
     }
 }
 
-/// Icon for a top-level window. Not cached here (window icons can change); the
-/// caller caches per hwnd.
-pub fn for_window(hwnd: HWND, size: u32) -> Option<Rc<Icon>> {
-    unsafe {
-        // UWP apps: the frame window belongs to ApplicationFrameHost; use the
-        // hosted CoreWindow's process icon instead.
-        let mut cls = [0u16; 64];
-        let n = GetClassNameW(hwnd, &mut cls);
-        let class = String::from_utf16_lossy(&cls[..n as usize]);
-        if class == "ApplicationFrameWindow" {
-            if let Ok(core) = FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), PCWSTR::null()) {
-                if let Some(p) = process_path(core) {
-                    if let Some(i) = for_path(&p, size) {
-                        return Some(i);
-                    }
-                }
-            }
-        }
-        if size > 24 {
-            // Prefer the exe's large icon for crispness.
-            if let Some(p) = process_path(hwnd) {
-                if !p.to_lowercase().ends_with("applicationframehost.exe") {
-                    if let Some(i) = for_path(&p, size) {
-                        return Some(i);
-                    }
-                }
-            }
-        }
-        let mut res: usize = 0;
-        for which in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
-            let r = SendMessageTimeoutW(
-                hwnd,
-                WM_GETICON,
-                WPARAM(which as usize),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                100,
-                Some(&mut res),
-            );
-            if r.0 != 0 && res != 0 {
-                if let Some(i) = hicon_pixels(HICON(res as *mut _)) {
-                    return Some(i);
-                }
-            }
-        }
-        for idx in [GCLP_HICON, GCLP_HICONSM] {
-            let h = GetClassLongPtrW(hwnd, idx);
-            if h != 0 {
-                if let Some(i) = hicon_pixels(HICON(h as *mut _)) {
-                    return Some(i);
-                }
-            }
-        }
-        process_path(hwnd).and_then(|p| for_path(&p, size))
+/// Store/UWP windows: the AppUserModelID gives the real app icon.
+unsafe fn window_aumid(hwnd: HWND) -> Option<String> {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+    let v = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
+    let s = v.to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
     }
+}
+
+unsafe fn load_window(hwnd: HWND, size: u32) -> Option<Raw> {
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(hwnd, &mut cls);
+    let class = String::from_utf16_lossy(&cls[..n as usize]);
+    if class == "ApplicationFrameWindow" {
+        // UWP frame: ask the hosted CoreWindow / the frame for its AUMID.
+        let core = FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), PCWSTR::null()).ok();
+        for h in [core, Some(hwnd)].into_iter().flatten() {
+            if let Some(id) = window_aumid(h) {
+                if let Some(r) = load_path(&format!("shell:AppsFolder\\{id}"), size) {
+                    return Some(r);
+                }
+            }
+        }
+        if let Some(core) = core {
+            if let Some(p) = process_path(core) {
+                if let Some(r) = load_path(&p, size) {
+                    return Some(r);
+                }
+            }
+        }
+    }
+    if let Some(id) = window_aumid(hwnd) {
+        if id.contains('!') {
+            if let Some(r) = load_path(&format!("shell:AppsFolder\\{id}"), size) {
+                return Some(r);
+            }
+        }
+    }
+    if size > 24 {
+        // The exe's large icon is crisper than WM_GETICON's.
+        if let Some(p) = process_path(hwnd) {
+            if !p.to_lowercase().ends_with("applicationframehost.exe") {
+                if let Some(r) = load_path(&p, size) {
+                    return Some(r);
+                }
+            }
+        }
+    }
+    let mut res: usize = 0;
+    for which in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+        let r = SendMessageTimeoutW(
+            hwnd,
+            WM_GETICON,
+            WPARAM(which as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            200,
+            Some(&mut res),
+        );
+        if r.0 != 0 && res != 0 {
+            if let Some(i) = hicon_pixels(HICON(res as *mut _)) {
+                return Some(i);
+            }
+        }
+    }
+    for idx in [GCLP_HICON, GCLP_HICONSM] {
+        let h = GetClassLongPtrW(hwnd, idx);
+        if h != 0 {
+            if let Some(i) = hicon_pixels(HICON(h as *mut _)) {
+                return Some(i);
+            }
+        }
+    }
+    process_path(hwnd).and_then(|p| load_path(&p, size))
 }
