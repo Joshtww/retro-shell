@@ -304,6 +304,9 @@ pub struct App {
     pub task_mon: Vec<usize>,
     /// Fullscreen state per monitor as last applied (empty = unknown).
     pub fs: Vec<bool>,
+    /// Monitor whose bars are shown over its fullscreen window because Win
+    /// opened the launcher there (like Windows); ends when the launcher hides.
+    pub peek: Option<usize>,
     pub last_rereg: Instant,
     /// Explorer's taskbar window as last seen (0 = not yet), and a new one
     /// seen once but not yet acted on (Explorer restarted: explorer_watch).
@@ -642,6 +645,7 @@ pub fn run() -> i32 {
         task_min: vec![],
         task_mon: vec![],
         fs: vec![],
+        peek: None,
         last_rereg: Instant::now() - std::time::Duration::from_secs(60),
         ex_tray: 0,
         ex_tray_new: 0,
@@ -850,13 +854,20 @@ fn run_cmd(c: Cmd) {
                 if was {
                     a.launcher_hidden_at = Instant::now();
                 }
-                (a.launcher, was)
+                (a.launcher, was, a.peek.take().is_some())
             });
-            if let Some((h, true)) = h {
-                unsafe {
-                    let _ = ShowWindow(h, SW_HIDE);
+            if let Some((h, was, peeked)) = h {
+                if was {
+                    unsafe {
+                        let _ = ShowWindow(h, SW_HIDE);
+                    }
+                    redraw_bars();
                 }
-                redraw_bars();
+                if peeked {
+                    // back to the game: hide its bars again (or keep them if the
+                    // user switched to another app from the taskbar)
+                    recheck_fullscreen();
+                }
             }
         }
         Cmd::ShowSettings => show_settings(),
@@ -1414,9 +1425,10 @@ fn show_settings() {
 
 /// Hide the bars of monitors showing a fullscreen window, show the others.
 fn apply_fullscreen(fs: &[bool]) {
-    let Some((bars, launcher_on_fs)) = with_app(|a| {
+    let Some((bars, launcher_on_fs, peek)) = with_app(|a| {
         let lm = a.surfs.get(&key(a.launcher)).map_or(0, |s| s.mon);
-        (a.bars.clone(), a.launcher_visible && fs.get(lm).copied().unwrap_or(false))
+        let peek = a.peek;
+        (a.bars.clone(), a.launcher_visible && peek != Some(lm) && fs.get(lm).copied().unwrap_or(false), peek)
     }) else {
         return;
     };
@@ -1424,7 +1436,7 @@ fn apply_fullscreen(fs: &[bool]) {
         run_cmd(Cmd::HideLauncher);
     }
     for (b, _, m) in bars {
-        let full = fs.get(m).copied().unwrap_or(false);
+        let full = fs.get(m).copied().unwrap_or(false) && peek != Some(m);
         unsafe {
             if full {
                 let _ = ShowWindow(b, SW_HIDE);
@@ -2689,11 +2701,13 @@ impl App {
                     .iter()
                     .position(|m| p.x >= m.rect.left && p.x < m.rect.right && p.y >= m.rect.top && p.y < m.rect.bottom)
                     .unwrap_or(0);
-                // a fullscreen app on that monitor keeps its keyboard (like games expect)
-                if self.fs.get(m).copied().unwrap_or(false) {
-                    return (Some(LRESULT(0)), vec![]);
-                }
                 self.launcher_mon = m;
+                // over a fullscreen app (a game): show that monitor's bars with the
+                // launcher, like Windows shows its taskbar with Start
+                if self.fs.get(m).copied().unwrap_or(false) && !self.launcher_visible {
+                    self.peek = Some(m);
+                    return (Some(LRESULT(0)), vec![Cmd::Fullscreen(self.fs.clone()), Cmd::ToggleLauncher]);
+                }
                 (Some(LRESULT(0)), vec![Cmd::ToggleLauncher])
             }
             deskwatch::WM_DESK_CHANGED => {
