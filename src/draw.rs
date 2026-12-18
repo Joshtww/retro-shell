@@ -249,7 +249,7 @@ impl App {
     pub fn draw_desktop(&self, dc: &mut Dc) {
         let t = self.settings.theme;
         let (w, h) = (dc.cv.size.0 as f32, dc.cv.size.1 as f32);
-        draw_wallpaper(dc.cv, t, self.accent(), w, h, 0.0, 0.0);
+        self.paint_wall(dc.cv, w, h, 0.0, 0.0);
         dc.ui();
         let (lw, lh) = dc.logical();
         dc.hit(R::new(0.0, 0.0, lw, lh), Hit::Background);
@@ -510,6 +510,26 @@ impl App {
         dc.cv.unclip();
     }
 
+    /// The desktop picture for a `w`×`h` pixel monitor, offset by (tx, ty) (bars).
+    fn paint_wall(&self, cv: &mut Canvas, w: f32, h: f32, tx: f32, ty: f32) {
+        use crate::app::WallSrc;
+        match self.wall_src() {
+            WallSrc::Art(k) => draw_wallpaper(cv, k, self.accent_of(k), w, h, tx, ty),
+            WallSrc::Photo(p, stamp) => match icons::photo(&p, w as u32, h as u32, stamp) {
+                Some(ic) => {
+                    cv.set_transform(1.0, 0.0, 0.0);
+                    cv.icon(&ic, R::new(tx, ty, w, h));
+                }
+                // still loading, or unreadable: the theme's picture meanwhile
+                None => draw_wallpaper(cv, self.settings.theme, self.accent(), w, h, tx, ty),
+            },
+            WallSrc::Solid(c) => {
+                cv.set_transform(1.0, 0.0, 0.0);
+                cv.fill(R::new(tx, ty, w, h), hex(c));
+            }
+        }
+    }
+
     /// The clock's calendar flyout.
     pub fn draw_cal_flyout(&self, dc: &mut Dc) {
         use crate::calendar;
@@ -649,12 +669,11 @@ impl App {
         unsafe {
             let _ = GetWindowRect(hwnd, &mut wr);
         }
-        let t = self.settings.theme;
         if role != Role::ClassicTaskbar {
             // the wallpaper continues under the translucent bar: draw it in monitor coordinates
             let m = self.mons.get(dc.mon).map_or(RECT::default(), |m| m.rect);
             let (mw, mh) = ((m.right - m.left) as f32, (m.bottom - m.top) as f32);
-            draw_wallpaper(dc.cv, t, self.accent(), mw, mh, -(wr.left - m.left) as f32, -(wr.top - m.top) as f32);
+            self.paint_wall(dc.cv, mw, mh, -(wr.left - m.left) as f32, -(wr.top - m.top) as f32);
         }
         dc.ui();
         match role {
@@ -1436,6 +1455,10 @@ impl App {
                 }
             }
         }
+        y += 72.0;
+        let cur = crate::app::wall_current(&self.settings);
+        let chips: Vec<_> = crate::app::WALL_CHOICES.iter().map(|(id, _, chip)| (chip.to_string(), Hit::SetWall(*id), *id == cur)).collect();
+        row(dc, y, "DESKTOP BACKGROUND", &chips);
         y += 72.0;
         let on = self.settings.start_with_windows;
         row(dc, y, "START WITH WINDOWS", &[("Off".into(), Hit::Autostart(false), !on), ("On".into(), Hit::Autostart(true), on)]);

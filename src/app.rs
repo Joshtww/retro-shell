@@ -29,7 +29,7 @@ use crate::icons::{self, Icon};
 use crate::monitors::{self, Mon};
 use crate::programs::{self, DesktopItem, Program};
 use crate::safety;
-use crate::settings::{self, DeskSort, IconSize, Settings, ThemeKind};
+use crate::settings::{self, DeskSort, IconSize, Settings, ThemeKind, Wallpaper};
 use crate::shellmenu;
 use crate::{deskwatch, rename};
 use crate::tasks::{self, Task};
@@ -43,6 +43,14 @@ pub const WM_REPAINT: u32 = WM_APP + 3;
 pub const WM_EXIT_REQ: u32 = WM_APP + 4;
 /// An update check or install finished (result in UPDATE_RESULT).
 pub const WM_UPDATE: u32 = WM_APP + 30;
+
+/// Where the desktop picture comes from.
+pub enum WallSrc {
+    Art(ThemeKind),
+    /// File and a stamp that changes with it.
+    Photo(String, u64),
+    Solid(u32),
+}
 
 /// Where the update check / install stands (shown in Settings).
 #[derive(Clone, Debug)]
@@ -148,6 +156,8 @@ pub enum Hit {
     TrayToggle,
     /// Overflow button of the task area on a monitor.
     TaskMore(usize),
+    /// Settings: desktop background choice (see WALL_CHOICES).
+    SetWall(u32),
     /// The bar's clock (click: calendar).
     Clock,
     /// Calendar: previous / next month; back to today.
@@ -208,6 +218,8 @@ impl Surf {
 }
 
 pub enum Cmd {
+    /// Ask for a picture file for the desktop.
+    ChooseWallpaper,
     /// Show / hide the calendar for the bar on this monitor.
     ToggleCalendar(usize),
     HideCalendar,
@@ -270,6 +282,8 @@ pub struct App {
     pub launcher: HWND,
     pub tip: HWND,
     pub calendar: HWND,
+    /// The Windows desktop background (file, stamp) as last read.
+    pub win_wall: (String, u64),
     pub cal_visible: bool,
     cal_hidden_at: Instant,
     cal_mon: usize,
@@ -614,6 +628,7 @@ pub fn run() -> i32 {
         tip,
         tip_lines: vec![],
         calendar,
+        win_wall: programs::windows_wallpaper(),
         cal_visible: false,
         cal_hidden_at: Instant::now(),
         cal_mon: 0,
@@ -758,6 +773,7 @@ fn redraw_all() {
 fn run_cmd(c: Cmd) {
     match c {
         Cmd::RedrawAll => redraw_all(),
+        Cmd::ChooseWallpaper => choose_wallpaper(),
         Cmd::ToggleCalendar(mon) => {
             let Some((vis, recently, same)) =
                 with_app(|a| (a.cal_visible, a.cal_hidden_at.elapsed().as_millis() < 250, a.cal_mon == mon))
@@ -1362,7 +1378,7 @@ fn show_calendar(mi: usize) {
 }
 
 fn settings_size(scale: f32) -> (i32, i32) {
-    let (cw, ch) = ((500.0 * scale).round() as i32, (552.0 * scale).round() as i32);
+    let (cw, ch) = ((540.0 * scale).round() as i32, (624.0 * scale).round() as i32);
     let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
     unsafe {
         let _ = AdjustWindowRectEx(&mut rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, false, WINDOW_EX_STYLE(0));
@@ -1585,6 +1601,18 @@ fn choose_avatar() {
     }
 }
 
+/// Desktop picture from a file the user picks.
+fn choose_wallpaper() {
+    if let Some(path) = pick_picture("Choose a desktop background") {
+        safety::log(&format!("wallpaper: {path}"));
+        with_app(|a| {
+            a.settings.wallpaper = Some(Wallpaper::Picture(path));
+            a.settings.save();
+        });
+        redraw_all();
+    }
+}
+
 /// Classic start button: use a picture of the user's own as its logo.
 fn choose_start_logo() {
     if let Some(path) = pick_picture("Choose a logo for the start button") {
@@ -1741,8 +1769,58 @@ fn desk_top_items(s: &Settings) -> Vec<shellmenu::TopItem> {
     vec![
         shellmenu::TopItem { id: 0, text: "View".into(), subs: view },
         shellmenu::TopItem { id: 0, text: "Sort by".into(), subs: sort },
+        shellmenu::TopItem { id: 0, text: "Background".into(), subs: wall_menu(s) },
         shellmenu::TopItem { id: 2, text: "Refresh".into(), subs: vec![] },
     ]
+}
+
+/// Desktop background choices: (menu id, menu text, Settings chip text).
+/// 200 = the theme's own picture (the default).
+pub const WALL_CHOICES: [(u32, &str, &str); 6] = [
+    (200, "Theme's own picture", "Theme"),
+    (201, "Lakeside", "Lakeside"),
+    (202, "Dunes", "Dunes"),
+    (203, "Night sky", "Night sky"),
+    (204, "Windows background", "Windows"),
+    (WALL_PICTURE, "Choose a picture…", "Picture…"),
+];
+pub const WALL_PICTURE: u32 = 205;
+const WALL_PERSONALIZE: u32 = 206;
+
+fn wall_choice(id: u32) -> Option<Wallpaper> {
+    match id {
+        201 => Some(Wallpaper::Art(ThemeKind::Classic)),
+        202 => Some(Wallpaper::Art(ThemeKind::Calm)),
+        203 => Some(Wallpaper::Art(ThemeKind::Dusk)),
+        204 => Some(Wallpaper::Windows),
+        _ => None,
+    }
+}
+
+/// Which choice is in use (for the check mark / selected chip).
+pub fn wall_current(s: &Settings) -> u32 {
+    match &s.wallpaper {
+        None => 200,
+        Some(Wallpaper::Art(ThemeKind::Classic)) => 201,
+        Some(Wallpaper::Art(ThemeKind::Calm)) => 202,
+        Some(Wallpaper::Art(ThemeKind::Dusk)) => 203,
+        Some(Wallpaper::Windows) => 204,
+        Some(Wallpaper::Picture(_)) => WALL_PICTURE,
+    }
+}
+
+fn wall_menu(s: &Settings) -> Vec<(u32, String, bool)> {
+    let cur = wall_current(s);
+    let mut v: Vec<(u32, String, bool)> = Vec::new();
+    for (i, (id, text, _)) in WALL_CHOICES.iter().enumerate() {
+        if i == 4 {
+            v.push((0, String::new(), false));
+        }
+        v.push((*id, text.to_string(), *id == cur));
+    }
+    v.push((0, String::new(), false));
+    v.push((WALL_PERSONALIZE, "Windows background settings…".into(), false));
+    v
 }
 
 fn shell_menu(x: i32, y: i32) {
@@ -1792,6 +1870,25 @@ fn shell_action(id: u32) {
             });
             redraw_all();
         }
+        200..=204 => {
+            with_app(|a| {
+                a.settings.wallpaper = wall_choice(id);
+                a.settings.save();
+                a.refresh_win_wall();
+                safety::log(&format!("wallpaper: {:?}", a.settings.wallpaper));
+            });
+            redraw_all();
+        }
+        WALL_PICTURE => choose_wallpaper(),
+        WALL_PERSONALIZE => {
+            // what's picked there shows here (WM_SETTINGCHANGE)
+            with_app(|a| {
+                a.settings.wallpaper = Some(Wallpaper::Windows);
+                a.settings.save();
+            });
+            let _ = programs::launch("ms-settings:personalization-background");
+            redraw_all();
+        }
         111..=114 => {
             // sorting lays the icons out afresh, forgetting dragged positions (as Explorer)
             let sort = SORTS.iter().find(|v| v.0 == id).map(|v| v.1).unwrap_or_default();
@@ -1827,9 +1924,47 @@ impl App {
         self.settings.avatar.as_deref().filter(|p| std::path::Path::new(p).exists()).or(self.account_pic.as_deref())
     }
 
+    /// Where the desktop picture comes from now.
+    pub fn wall_src(&self) -> WallSrc {
+        match &self.settings.wallpaper {
+            None => WallSrc::Art(self.settings.theme),
+            Some(Wallpaper::Art(k)) => WallSrc::Art(*k),
+            Some(Wallpaper::Picture(p)) if std::path::Path::new(p).exists() => WallSrc::Photo(p.clone(), 0),
+            Some(Wallpaper::Picture(_)) => WallSrc::Art(self.settings.theme),
+            Some(Wallpaper::Windows) => match &self.win_wall {
+                (p, s) if !p.is_empty() => WallSrc::Photo(p.clone(), *s),
+                _ => WallSrc::Solid(programs::desktop_color()),
+            },
+        }
+    }
+
+    /// The Windows background was set (or may have been): follow it unless a
+    /// picture was chosen here and this is only a slideshow turning over.
+    fn win_wall_changed(&mut self, changed: bool) {
+        let follow = self.settings.wallpaper.is_none() || (changed && !programs::windows_slideshow());
+        if follow && self.settings.wallpaper != Some(Wallpaper::Windows) {
+            self.settings.wallpaper = Some(Wallpaper::Windows);
+            self.settings.save();
+            safety::log(&format!("wallpaper: set through Windows ({}), following it", self.win_wall.0));
+        }
+    }
+
+    /// Re-read the Windows background; true if it changed.
+    fn refresh_win_wall(&mut self) -> bool {
+        let w = programs::windows_wallpaper();
+        let changed = w != self.win_wall;
+        self.win_wall = w;
+        changed
+    }
+
     pub fn accent(&self) -> crate::gfx::C {
+        self.accent_of(self.settings.theme)
+    }
+
+    /// A theme's accent colour (the built-in pictures use it too).
+    pub fn accent_of(&self, t: ThemeKind) -> crate::gfx::C {
         use crate::theme::*;
-        match self.settings.theme {
+        match t {
             ThemeKind::Classic => crate::gfx::hex(0x316ac5),
             ThemeKind::Calm => crate::gfx::hex(CALM_ACCENTS[self.settings.accent_calm % 4]),
             ThemeKind::Dusk => crate::gfx::hex(DUSK_ACCENTS[self.settings.accent_dusk % 4]),
@@ -2295,6 +2430,16 @@ impl App {
                 self.settings.save();
                 cmds.push(Cmd::RedrawAll);
             }
+            Hit::SetWall(id) => {
+                if id == WALL_PICTURE {
+                    cmds.push(Cmd::ChooseWallpaper);
+                } else {
+                    self.settings.wallpaper = wall_choice(id);
+                    self.settings.save();
+                    self.refresh_win_wall();
+                    cmds.push(Cmd::RedrawAll);
+                }
+            }
             Hit::Autostart(on) => {
                 self.settings.start_with_windows = on;
                 self.settings.save();
@@ -2482,6 +2627,11 @@ impl App {
                             let _ = InvalidateRect(Some(self.calendar), None, false); // its clock shows seconds
                         }
                     }
+                    // not every way of setting the Windows background broadcasts it
+                    if st.wSecond % 2 == 0 && self.refresh_win_wall() {
+                        self.win_wall_changed(true);
+                        return (Some(LRESULT(0)), fs.into_iter().chain(fix).chain(Some(Cmd::RedrawAll)).collect());
+                    }
                     if st.wMinute != self.minute {
                         self.minute = st.wMinute;
                         return (Some(LRESULT(0)), fs.into_iter().chain(Some(Cmd::RedrawAll)).collect());
@@ -2588,6 +2738,14 @@ impl App {
             }
             // bars/launcher are placed by us in physical pixels: ignore the suggestion
             WM_DPICHANGED => (Some(LRESULT(0)), vec![]),
+            // a background set through Windows (Personalize, "Set as desktop
+            // background"): show it. A slideshow's own changes don't override a
+            // picture chosen here.
+            WM_SETTINGCHANGE if kind == Kind::Controller && wp.0 as u32 == SPI_SETDESKWALLPAPER.0 => {
+                let changed = self.refresh_win_wall();
+                self.win_wall_changed(changed);
+                (None, vec![Cmd::RedrawAll])
+            }
             WM_SETTINGCHANGE if kind == Kind::Controller && wp.0 as u32 == SPI_SETWORKAREA.0 => {
                 unsafe {
                     SetTimer(Some(self.ctrl), TIMER_PLACE, 300, None);

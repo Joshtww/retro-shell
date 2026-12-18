@@ -205,6 +205,52 @@ pub struct DesktopItem {
 }
 
 /// The Windows account picture of the signed-in user (largest available).
+/// The Windows desktop background: (file, a stamp that changes with the file).
+/// An empty file means a solid colour.
+pub fn windows_wallpaper() -> (String, u64) {
+    let mut buf = [0u16; 1024];
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETDESKWALLPAPER, buf.len() as u32, Some(buf.as_mut_ptr() as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+            .is_ok()
+    };
+    if !ok {
+        return (String::new(), 0);
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..n]);
+    let stamp = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64);
+    (path, stamp)
+}
+
+/// Is the Windows background a slideshow (changing by itself)?
+pub fn windows_slideshow() -> bool {
+    let mut v = 0u32;
+    let mut len = 4u32;
+    unsafe {
+        windows::Win32::System::Registry::RegGetValueW(
+            windows::Win32::System::Registry::HKEY_CURRENT_USER,
+            windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers"),
+            windows::core::w!("BackgroundType"),
+            windows::Win32::System::Registry::RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut _),
+            Some(&mut len),
+        )
+        .is_ok()
+            && v == 2
+    }
+}
+
+/// Windows' desktop colour (shown when there is no background picture), as 0xRRGGBB.
+pub fn desktop_color() -> u32 {
+    let c = unsafe { windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_DESKTOP) };
+    ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff)
+}
+
 pub fn account_picture() -> Option<String> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;

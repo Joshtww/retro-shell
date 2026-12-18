@@ -19,6 +19,17 @@ pub enum ThemeKind {
     Dusk,
 }
 
+/// What the desktop shows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Wallpaper {
+    /// One of the built-in pictures, whatever the theme.
+    Art(ThemeKind),
+    /// The Windows desktop background (Personalize, "Set as desktop background", slideshows).
+    Windows,
+    /// A picture file.
+    Picture(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IconSize {
     Small,
@@ -53,6 +64,8 @@ pub struct Settings {
     pub avatar: Option<String>,
     /// Picture for the Classic start button; None = Retro Shell's logo.
     pub start_logo: Option<String>,
+    /// None: the theme's own picture (and a background set through Windows is followed).
+    pub wallpaper: Option<Wallpaper>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,6 +92,7 @@ impl Default for Settings {
             desk_icons_hidden: false,
             avatar: None,
             start_logo: None,
+            wallpaper: None,
         }
     }
 }

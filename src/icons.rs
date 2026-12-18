@@ -43,6 +43,8 @@ enum Key {
     Window(isize, u32),
     /// A picture file, centre-cropped to a square (bool: cut to a circle).
     Image(String, u32, bool),
+    /// A desktop picture cover-cropped to w×h; the last field changes when the file does.
+    Photo(String, u32, u32, u64),
 }
 
 struct Shared {
@@ -92,6 +94,13 @@ fn worker(rx: Arc<Mutex<Receiver<Key>>>) {
                 }
                 Key::Window(h, s) => load_window(HWND(*h as *mut _), *s),
                 Key::Image(p, s, round) => load_image(p, *s, *round),
+                Key::Photo(p, w, h, _) => {
+                    let r = load_photo(p, *w, *h);
+                    if r.is_none() {
+                        crate::safety::log(&format!("wallpaper: can't load {p}"));
+                    }
+                    r
+                }
             }
         };
         shared().done.lock().unwrap().insert(key, raw);
@@ -136,6 +145,15 @@ pub fn for_path(path: &str, size: u32) -> Option<Rc<Icon>> {
 
 /// A picture file as a `size` px square, optionally cut to a circle.
 /// Returns None until loaded (or if the file can't be read).
+/// A desktop picture filling w×h pixels (cropped, not stretched). Pictures of
+/// other files or older versions of this one are dropped from the cache.
+pub fn photo(path: &str, w: u32, h: u32, stamp: u64) -> Option<Rc<Icon>> {
+    let stale = |k: &Key| matches!(k, Key::Photo(p, _, _, s) if p != path || *s != stamp);
+    READY.with(|r| r.borrow_mut().retain(|k, _| !stale(k)));
+    shared().done.lock().unwrap().retain(|k, _| !stale(k));
+    get(Key::Photo(path.to_string(), w, h, stamp))
+}
+
 pub fn picture(path: &str, size: u32, round: bool) -> Option<Rc<Icon>> {
     get(Key::Image(path.to_string(), size, round))
 }
@@ -188,6 +206,37 @@ unsafe fn hbitmap_pixels(hbm: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     Some((w, h, px))
+}
+
+unsafe fn load_photo(path: &str, w: u32, h: u32) -> Option<Raw> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+    let wp: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+    let dec = f.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+    let frame = dec.GetFrame(0).ok()?;
+    let (mut iw, mut ih) = (0u32, 0u32);
+    frame.GetSize(&mut iw, &mut ih).ok()?;
+    if iw == 0 || ih == 0 {
+        return None;
+    }
+    // largest centred piece with the screen's shape ("Fill")
+    let (cw, ch) = if iw as u64 * h as u64 > ih as u64 * w as u64 {
+        (((ih as u64 * w as u64) / h as u64).max(1) as u32, ih)
+    } else {
+        (iw, ((iw as u64 * h as u64) / w as u64).max(1) as u32)
+    };
+    let clip = f.CreateBitmapClipper().ok()?;
+    let rc = WICRect { X: ((iw - cw) / 2) as i32, Y: ((ih - ch) / 2) as i32, Width: cw as i32, Height: ch as i32 };
+    clip.Initialize(&frame, &rc).ok()?;
+    let sc = f.CreateBitmapScaler().ok()?;
+    sc.Initialize(&clip, w, h, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+    let conv = f.CreateFormatConverter().ok()?;
+    conv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+    let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+    conv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+    Some(Raw { w, h, px })
 }
 
 unsafe fn load_image(path: &str, size: u32, round: bool) -> Option<Raw> {

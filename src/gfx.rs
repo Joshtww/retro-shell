@@ -174,6 +174,7 @@ pub struct Canvas {
     brush: ID2D1SolidColorBrush,
     formats: HashMap<(String, u32, u32, bool, Align, bool), IDWriteTextFormat>,
     bitmaps: HashMap<u64, ID2D1Bitmap>,
+    big: Vec<u64>,
 }
 
 pub fn client_size(hwnd: HWND) -> (u32, u32) {
@@ -208,7 +209,7 @@ impl Canvas {
             let rt = g.d2d.CreateHwndRenderTarget(&props, &hprops).ok()?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = rt.CreateSolidColorBrush(&hex(0).d2d(), None).ok()?;
-            Some(Canvas { hwnd, rt, size, brush, formats: HashMap::new(), bitmaps: HashMap::new() })
+            Some(Canvas { hwnd, rt, size, brush, formats: HashMap::new(), bitmaps: HashMap::new(), big: Vec::new() })
         }
     }
 
@@ -466,6 +467,14 @@ impl Canvas {
                     Ok(b) => {
                         if self.bitmaps.len() > 600 {
                             self.bitmaps.clear();
+                        }
+                        if ic.w * ic.h > 512 * 512 {
+                            // desktop pictures: keep only the newest couple on the GPU
+                            self.big.push(ic.id);
+                            while self.big.len() > 2 {
+                                let old = self.big.remove(0);
+                                self.bitmaps.remove(&old);
+                            }
                         }
                         self.bitmaps.insert(ic.id, b.clone());
                         b
