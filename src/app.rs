@@ -106,6 +106,8 @@ pub enum Hit {
     /// The Start menu's user picture (click: choose one).
     Avatar,
     ExitShell,
+    /// Start menu power button: Sleep / Restart / Shut down.
+    Power,
     BackToWindows,
     LogOff,
     RunDialog,
@@ -190,6 +192,8 @@ pub enum Cmd {
     ToggleShell,
     Exit,
     LogOff,
+    /// The power menu at the cursor (Sleep, Restart, Shut down).
+    PowerMenu,
     RedrawAll,
     /// New fullscreen state per monitor: hide/show that monitor's bars.
     Fullscreen(Vec<bool>),
@@ -855,8 +859,66 @@ fn run_cmd(c: Cmd) {
                 let _ = ExitWindowsEx(EWX_LOGOFF, SHUTDOWN_REASON(0));
             }
         },
+        Cmd::PowerMenu => power_menu(),
         Cmd::Fullscreen(fs) => apply_fullscreen(&fs),
     }
+}
+
+/// Start menu power button. The launcher owns the menu, so it stays open
+/// while the menu is up; picking an entry closes it first.
+fn power_menu() {
+    let Some(owner) = with_app(|a| a.launcher) else { return };
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    let pick = popup_on(owner, &[(1, "Sleep"), (2, "Restart"), (3, "Shut down")], pt.x, pt.y);
+    if pick == 0 {
+        return;
+    }
+    run_cmd(Cmd::HideLauncher);
+    safety::log(&format!("power menu: {}", ["", "sleep", "restart", "shut down"][pick as usize]));
+    unsafe {
+        if pick == 1 {
+            // sleep (not hibernate), wake events allowed
+            let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
+            return;
+        }
+        if !shutdown_privilege() {
+            let _ = MessageBoxW(None, w!("Windows did not allow Retro Shell to shut down or restart."), w!("Retro Shell"), MB_OK | MB_ICONWARNING);
+            return;
+        }
+        // our bars go away cleanly through WM_ENDSESSION; restore first anyway
+        safety::restore_taskbar();
+        let how = if pick == 2 { EWX_REBOOT } else { EWX_SHUTDOWN | EWX_POWEROFF };
+        let reason = SHUTDOWN_REASON(0x0004_0000 | 0x8000_0000); // planned, other
+        let _ = ExitWindowsEx(how, reason);
+    }
+}
+
+/// Enable SeShutdownPrivilege for this process (needed by ExitWindowsEx).
+unsafe fn shutdown_privilege() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut tok = HANDLE::default();
+    if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok).is_err() {
+        return false;
+    }
+    let mut luid = LUID::default();
+    let ok = LookupPrivilegeValueW(None, w!("SeShutdownPrivilege"), &mut luid).is_ok() && {
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+        };
+        AdjustTokenPrivileges(tok, false, Some(&tp), 0, None, None).is_ok()
+            && windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_SUCCESS
+    };
+    let _ = CloseHandle(tok);
+    ok
 }
 
 fn redraw_bars() {
@@ -1938,6 +2000,7 @@ impl App {
             Hit::Search => {}
             Hit::Avatar => cmds.push(Cmd::ChooseAvatar),
             Hit::ExitShell => cmds.push(Cmd::Exit),
+            Hit::Power => cmds.push(Cmd::PowerMenu),
             Hit::BackToWindows => {
                 cmds.push(Cmd::HideLauncher);
                 cmds.push(Cmd::ToggleShell);

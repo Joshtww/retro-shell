@@ -1047,11 +1047,11 @@ impl App {
         let fr = R::new(2.0, foot_y, lw - 4.0, 44.0);
         dc.cv.vgrad(fr, 0.0, &[(0.0, hex(0x1f6ae0)), (1.0, hex(0x1046b8))]);
         let ff = Font::new(fam, 12.0, 400);
-        let exit_w = 34.0 + dc.cv.measure("Exit shell", &ff) + 8.0;
+        let exit_w = 34.0 + dc.cv.measure("Turn off", &ff) + 8.0;
         let log_w = 34.0 + dc.cv.measure("Log off", &ff) + 8.0;
         let er = R::new(fr.right() - 10.0 - exit_w, fr.y + 6.0, exit_w, 32.0);
         let lr = R::new(er.x - 10.0 - log_w, fr.y + 6.0, log_w, 32.0);
-        for (r, h, label, col) in [(lr, Hit::LogOff, "Log off", 0xf0a23a), (er, Hit::ExitShell, "Exit shell", 0xd9401f)] {
+        for (r, h, label, col) in [(lr, Hit::LogOff, "Log off", 0xf0a23a), (er, Hit::Power, "Turn off", 0xd9401f)] {
             if dc.hov(&h) {
                 dc.cv.fill_rr(r, 3.0, hexa(0xffffff, 0.15));
             }
@@ -1203,7 +1203,7 @@ impl App {
         let bs = foot_h;
         let pr = R::new(lw - pad - bs, foot_y, bs, bs);
         let gr = R::new(pr.x - 8.0 - bs, foot_y, bs, bs);
-        for (r, h) in [(gr, Hit::SettingsBtn), (pr, Hit::ExitShell)] {
+        for (r, h) in [(gr, Hit::SettingsBtn), (pr, Hit::Power)] {
             let base = if dusk { hexa(0xffffff, 0.06) } else { C { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } };
             let c = if dc.hov(&h) { if dusk { hexa(0xffffff, 0.14) } else { hexa(CALM_INK, 0.08) } } else { base };
             dc.cv.fill_rr(r, if dusk { 12.0 } else { 10.0 }, c);
