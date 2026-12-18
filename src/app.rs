@@ -405,6 +405,30 @@ fn appbar_place(h: HWND, edge: u32, px: i32, mon: RECT, force: bool) {
     }
 }
 
+/// Is there a strip between the work area's edge and `bar` that nothing uses
+/// (only the desktop shows there)? Then Explorer kept a stale, bigger reservation.
+unsafe fn stale_strip(bar: HWND, edge: u32, work: RECT) -> bool {
+    let mut b = RECT::default();
+    if !IsWindowVisible(bar).as_bool() || GetWindowRect(bar, &mut b).is_err() {
+        return false;
+    }
+    let (gap, pt) = match edge {
+        ABE_BOTTOM => (b.top - work.bottom, POINT { x: (b.left + b.right) / 2, y: (work.bottom + b.top) / 2 }),
+        ABE_TOP => (work.top - b.bottom, POINT { x: (b.left + b.right) / 2, y: (b.bottom + work.top) / 2 }),
+        ABE_LEFT => (work.left - b.right, POINT { x: (b.right + work.left) / 2, y: (b.top + b.bottom) / 2 }),
+        _ => (b.left - work.right, POINT { x: (work.right + b.left) / 2, y: (b.top + b.bottom) / 2 }),
+    };
+    if gap <= 3 {
+        return false;
+    }
+    let root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(root, &mut cls) as usize;
+    let cls = String::from_utf16_lossy(&cls[..n]);
+    // another app's appbar (or anything else) in the strip: leave it alone
+    matches!(cls.as_str(), "RetroShellDesktop" | "Progman" | "WorkerW" | "")
+}
+
 /// Put our desktop windows back right above Progman when they are not there.
 fn place_desktops(desktops: &[HWND]) {
     for d in desktops {
@@ -1547,7 +1571,7 @@ impl App {
         if !self.shell_on || self.last_rereg.elapsed().as_secs() < 5 || self.rereg_tries >= 3 {
             return None;
         }
-        for (_, role, m) in &self.bars {
+        for (bar, role, m) in &self.bars {
             let Some(mon) = self.mons.get(*m) else { continue };
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             if !unsafe { GetMonitorInfoW(HMONITOR(mon.hmon as *mut _), &mut mi) }.as_bool() {
@@ -1562,10 +1586,14 @@ impl App {
                 ABE_LEFT => w.left >= r.left + px,
                 _ => w.right <= r.right - px,
             };
-            if !ok {
+            // the opposite fault: more space kept than the bar uses (seen once
+            // after a scale change; Steam's pop-ups then float above the bar)
+            let stale = ok && unsafe { stale_strip(*bar, edge, w) };
+            if !ok || stale {
                 self.last_rereg = Instant::now();
                 self.rereg_tries += 1;
-                safety::log(&format!("appbar space lost on monitor {m} -> re-registering bars (try {})", self.rereg_tries));
+                let what = if ok { "too much appbar space kept" } else { "appbar space lost" };
+                safety::log(&format!("{what} on monitor {m} -> re-registering bars (try {})", self.rereg_tries));
                 if self.rereg_tries == 3 {
                     safety::log("appbar: giving up after 3 tries (Ctrl+Win+T twice re-registers)");
                 }
