@@ -1503,12 +1503,21 @@ impl App {
         dc.cv.fill(R::new(24.0, y - 8.0, lw - 48.0, 1.0), chip_border);
         dc.cv.text_wrap(
             "Ctrl+Win+T switches between Retro Shell and normal Windows.\nIf the taskbar is ever missing: run  retro-shell.exe --restore",
-            R::new(24.0, y, lw - 48.0 - 120.0, 44.0),
+            R::new(24.0, y, lw - 48.0, 40.0),
             &Font::new(fam, 11.5, 400),
             fg2,
             Align::Left,
         );
-        let er = R::new(lw - 24.0 - 110.0, y + 4.0, 110.0, 32.0);
+        y += 44.0;
+        // switch to normal Windows and back (also Ctrl+Win+T)
+        let label = if self.shell_on { "Back to Windows" } else { "Use Retro Shell" };
+        let br = R::new(24.0, y, dc.cv.measure(label, &cf) + 28.0, 32.0);
+        let c = if dc.hov(&Hit::BackToWindows) { chip.over(if t == ThemeKind::Dusk { hex(0x2a3150) } else { hex(0xdcd6ca) }) } else { chip };
+        dc.cv.fill_rr(br, rad, c);
+        dc.cv.stroke_rr(br, rad, chip_border, 1.0);
+        dc.cv.text(label, br, &cf, fg, Align::Center);
+        dc.hit(br, Hit::BackToWindows);
+        let er = R::new(lw - 24.0 - 110.0, y, 110.0, 32.0);
         let hov = dc.hov(&Hit::ExitShell);
         dc.cv.fill_rr(er, rad, if hov { hex(0xc0392b) } else { hex(0xd9401f) });
         dc.cv.text("Exit shell", er, &cf, hex(0xffffff), Align::Center);

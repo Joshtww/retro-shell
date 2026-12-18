@@ -1378,7 +1378,7 @@ fn show_calendar(mi: usize) {
 }
 
 fn settings_size(scale: f32) -> (i32, i32) {
-    let (cw, ch) = ((540.0 * scale).round() as i32, (624.0 * scale).round() as i32);
+    let (cw, ch) = ((540.0 * scale).round() as i32, (664.0 * scale).round() as i32);
     let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
     unsafe {
         let _ = AdjustWindowRectEx(&mut rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, false, WINDOW_EX_STYLE(0));
@@ -1737,19 +1737,12 @@ fn tray_overflow(x: i32, y: i32) {
 const SHELL_ITEMS: &[(u32, &str)] = &[
     (1, "Retro Shell settings…"),
     (2, "Refresh desktop"),
-    (0, ""),
-    (3, "Back to Windows (Ctrl+Win+T)"),
-    (4, "Exit Retro Shell"),
 ];
 
 /// Our entries at the end of the desktop background menu (View, Sort by and
 /// Refresh go on top: desk_top_items).
-const DESK_ITEMS: &[(u32, &str)] = &[
-    (1, "Retro Shell settings…"),
-    (0, ""),
-    (3, "Back to Windows (Ctrl+Win+T)"),
-    (4, "Exit Retro Shell"),
-];
+/// (Back to Windows and Exit are in Retro Shell settings.)
+const DESK_ITEMS: &[(u32, &str)] = &[(1, "Retro Shell settings…")];
 
 const VIEW_SIZES: [(u32, IconSize, &str); 3] =
     [(101, IconSize::Large, "Large icons"), (102, IconSize::Medium, "Medium icons"), (103, IconSize::Small, "Small icons")];
