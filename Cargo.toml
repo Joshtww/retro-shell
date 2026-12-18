@@ -2,7 +2,7 @@
 name = "retro-shell"
 version = "0.1.0"
 edition = "2021"
-description = "Personal retro desktop shell for Windows 11 (Stage 1 MVP)"
+description = "A retro taskbar, Start menu and desktop for Windows 11"
 publish = false
 
 [dependencies]

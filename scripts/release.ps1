@@ -21,7 +21,7 @@ $repo = (Select-String src\update.rs -Pattern 'pub const REPO: &str = "([^"]+)"'
 
 # version in Cargo.toml ([package] is the first 'version =' line)
 $toml = Get-Content Cargo.toml -Raw
-$toml = [regex]::Replace($toml, '(?m)^version = "[^"]*"', "version = `"$Version`"", 1)
+$toml = ([regex]'(?m)^version = "[^"]*"').Replace($toml, "version = `"$Version`"", 1)  # [package] only
 Set-Content Cargo.toml $toml -NoNewline
 
 # own build folder: target\release may hold a running copy of the shell
