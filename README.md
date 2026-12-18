@@ -116,3 +116,18 @@ If Explorer drops the space it reserves for our bars (seen now and then after Ct
 ## Known gaps (Stage 2)
 
 - **Launcher:** pins can't be reordered by dragging (use the menu).
+
+## Install, update, uninstall
+
+- **Install:** download `RetroShell-Setup-<version>.exe` from the GitHub Releases page and open it. It installs for the current Windows user (no admin rights) to `%LOCALAPPDATA%\Programs\RetroShell`, adds a Start menu shortcut and an entry in Settings > Apps, and starts with Windows.
+- **Updates:** an installed copy checks GitHub Releases 30 s after start and twice a day. When one is out, the gear gets an orange dot and Settings shows **Install x.y.z**. Downloads are verified with the project's ed25519 release signature before they replace anything.
+- **Uninstall:** Settings > Apps > Retro Shell, or `retro-shell.exe --uninstall` (`--quiet`: no questions, settings kept).
+
+## Making a release (maintainer)
+
+The release key lives in `%USERPROFILE%\.retro-shell\release.key`, outside the repo. Back it up: without it, installed copies can't be updated.
+
+```powershell
+scripts\release.ps1 -Version 0.2.0            # build + sign into dist\v0.2.0
+scripts\release.ps1 -Version 0.2.0 -Publish   # also commit, tag, push and create the GitHub release
+```
