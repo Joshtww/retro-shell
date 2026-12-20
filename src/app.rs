@@ -88,6 +88,8 @@ pub enum Role {
     DuskDock,
     /// Aurora's thin top bar (its dock is the CalmDock role).
     AuroraTop,
+    /// Daylight and Midnight: a full-width taskbar with centered icons (Windows 11 style).
+    ElevenBar,
 }
 
 impl Role {
@@ -99,6 +101,7 @@ impl Role {
             Role::DuskTop => (ABE_TOP, 36.0),
             Role::DuskDock => (ABE_LEFT, 96.0),
             Role::AuroraTop => (ABE_TOP, 36.0),
+            Role::ElevenBar => (ABE_BOTTOM, 48.0),
         }
     }
 }
@@ -110,6 +113,7 @@ pub fn roles(t: ThemeKind) -> Vec<Role> {
         ThemeKind::Dusk => vec![Role::DuskTop, Role::DuskDock],
         ThemeKind::Mist => vec![Role::CalmDock],
         ThemeKind::Aurora => vec![Role::AuroraTop, Role::CalmDock],
+        ThemeKind::Daylight | ThemeKind::Midnight => vec![Role::ElevenBar],
     }
 }
 
@@ -1335,6 +1339,7 @@ pub fn launcher_size(t: ThemeKind) -> (f32, f32) {
         ThemeKind::Dusk => (440.0, 520.0),
         ThemeKind::Mist => (540.0, 560.0),
         ThemeKind::Aurora => (580.0, 540.0),
+        ThemeKind::Daylight | ThemeKind::Midnight => (600.0, 600.0),
     }
 }
 
@@ -1365,6 +1370,7 @@ fn show_launcher() {
             ThemeKind::Calm => (ox + (sw - w) / 2, oy + sh - (100.0 * s).round() as i32 - h, w, h),
             ThemeKind::Dusk => (ox + (96.0 * s).round() as i32, oy + ((150.0 * s).round() as i32).min(sh - h - 10), w, h),
             ThemeKind::Mist => (ox + (sw - w) / 2, oy + sh - (100.0 * s).round() as i32 - h, w, h),
+            ThemeKind::Daylight | ThemeKind::Midnight => (ox + (sw - w) / 2, oy + sh - (60.0 * s).round() as i32 - h, w, h),
             // search first: in the upper middle of the screen, like a command palette
             ThemeKind::Aurora => {
                 let top = ((sh - h) / 2 - (70.0 * s).round() as i32).max((56.0 * s).round() as i32);
@@ -1412,6 +1418,7 @@ pub fn calendar_size(t: ThemeKind) -> (f32, f32) {
         ThemeKind::Dusk => (330.0, 410.0),
         ThemeKind::Mist => (340.0, 420.0),
         ThemeKind::Aurora => (330.0, 410.0),
+        ThemeKind::Daylight | ThemeKind::Midnight => (340.0, 420.0),
     }
 }
 
@@ -1452,6 +1459,7 @@ fn show_calendar(mi: usize, mode: Flyout) {
             ThemeKind::Dusk => (ox + (sw - w) / 2, oy + px(36.0) + px(8.0), w, h),
             ThemeKind::Mist => (ox + sw - w - px(20.0), oy + sh - px(104.0) - h + px(8.0), w, h),
             ThemeKind::Aurora => (ox + sw - w - px(12.0), oy + px(36.0) + px(8.0), w, h),
+            ThemeKind::Daylight | ThemeKind::Midnight => (ox + sw - w - px(12.0), oy + sh - px(60.0) - h, w, h),
         };
         (a.calendar, r)
     }) else {
@@ -1467,7 +1475,7 @@ fn show_calendar(mi: usize, mode: Flyout) {
 }
 
 fn settings_size(scale: f32) -> (i32, i32) {
-    let (cw, ch) = ((540.0 * scale).round() as i32, (704.0 * scale).round() as i32);
+    let (cw, ch) = ((540.0 * scale).round() as i32, (744.0 * scale).round() as i32);
     let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
     unsafe {
         let _ = AdjustWindowRectEx(&mut rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, false, WINDOW_EX_STYLE(0));
@@ -1859,13 +1867,15 @@ fn desk_top_items(s: &Settings) -> Vec<shellmenu::TopItem> {
 
 /// Desktop background choices: (menu id, menu text, Settings chip text).
 /// 200 = the theme's own picture (the default).
-pub const WALL_CHOICES: [(u32, &str, &str); 8] = [
+pub const WALL_CHOICES: [(u32, &str, &str); 10] = [
     (200, "Theme's own picture", "Theme"),
     (201, "Lakeside", "Lakeside"),
     (202, "Dunes", "Dunes"),
     (203, "Night sky", "Night sky"),
     (207, "Mist", "Mist"),
     (208, "Aurora", "Aurora"),
+    (209, "Daylight", "Daylight"),
+    (210, "Midnight", "Midnight"),
     (204, "Windows background", "Windows"),
     (WALL_PICTURE, "Choose a picture…", "Picture…"),
 ];
@@ -1879,6 +1889,8 @@ fn wall_choice(id: u32) -> Option<Wallpaper> {
         203 => Some(Wallpaper::Art(ThemeKind::Dusk)),
         207 => Some(Wallpaper::Art(ThemeKind::Mist)),
         208 => Some(Wallpaper::Art(ThemeKind::Aurora)),
+        209 => Some(Wallpaper::Art(ThemeKind::Daylight)),
+        210 => Some(Wallpaper::Art(ThemeKind::Midnight)),
         204 => Some(Wallpaper::Windows),
         _ => None,
     }
@@ -1893,6 +1905,8 @@ pub fn wall_current(s: &Settings) -> u32 {
         Some(Wallpaper::Art(ThemeKind::Dusk)) => 203,
         Some(Wallpaper::Art(ThemeKind::Mist)) => 207,
         Some(Wallpaper::Art(ThemeKind::Aurora)) => 208,
+        Some(Wallpaper::Art(ThemeKind::Daylight)) => 209,
+        Some(Wallpaper::Art(ThemeKind::Midnight)) => 210,
         Some(Wallpaper::Windows) => 204,
         Some(Wallpaper::Picture(_)) => WALL_PICTURE,
     }
@@ -1959,7 +1973,7 @@ fn shell_action(id: u32) {
             });
             redraw_all();
         }
-        200..=204 | 207 | 208 => {
+        200..=204 | 207..=210 => {
             with_app(|a| {
                 a.settings.wallpaper = wall_choice(id);
                 a.settings.save();
@@ -2059,6 +2073,8 @@ impl App {
             ThemeKind::Dusk => crate::gfx::hex(DUSK_ACCENTS[self.settings.accent_dusk % 4]),
             ThemeKind::Mist => crate::gfx::hex(MIST_ACCENTS[self.settings.accent_mist % 4]),
             ThemeKind::Aurora => crate::gfx::hex(AURORA_ACCENTS[self.settings.accent_aurora % 4]),
+            ThemeKind::Daylight => crate::gfx::hex(DAYLIGHT_ACCENTS[self.settings.accent_daylight % 4]),
+            ThemeKind::Midnight => crate::gfx::hex(MIDNIGHT_ACCENTS[self.settings.accent_midnight % 4]),
         }
     }
 
@@ -2432,7 +2448,7 @@ impl App {
         let kind = self.kind(key(hwnd));
         let (sx, sy) = Self::screen_pt(hwnd, x, y);
         let mut cmds = Vec::new();
-        if kind != Some(Kind::Launcher) && hit != Hit::Start {
+        if kind != Some(Kind::Launcher) && hit != Hit::Start && hit != Hit::Search {
             cmds.push(Cmd::HideLauncher);
         }
         if kind != Some(Kind::Calendar) && hit != Hit::Clock && hit != Hit::Quick {
@@ -2558,7 +2574,17 @@ impl App {
                 self.update_results();
                 cmds.push(Cmd::RedrawAll);
             }
-            Hit::Search => {}
+            Hit::Search => {
+                // the taskbar's search pill (Daylight, Midnight): open Start, ready to type
+                if let Some(sf) = self.surfs.get(&key(hwnd)) {
+                    if matches!(sf.kind, Kind::Bar(_)) {
+                        self.launcher_mon = sf.mon;
+                        if !self.launcher_visible {
+                            cmds.push(Cmd::ToggleLauncher);
+                        }
+                    }
+                }
+            }
             Hit::Avatar => cmds.push(Cmd::ChooseAvatar),
             Hit::ExitShell => cmds.push(Cmd::Exit),
             Hit::CheckUpdates => cmds.push(Cmd::CheckUpdates(true)),
@@ -2599,6 +2625,8 @@ impl App {
                     ThemeKind::Dusk => self.settings.accent_dusk = i,
                     ThemeKind::Mist => self.settings.accent_mist = i,
                     ThemeKind::Aurora => self.settings.accent_aurora = i,
+                    ThemeKind::Daylight => self.settings.accent_daylight = i,
+                    ThemeKind::Midnight => self.settings.accent_midnight = i,
                     ThemeKind::Classic => self.settings.accent_classic = i,
                 }
                 self.settings.save();

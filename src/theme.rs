@@ -5,6 +5,8 @@ use crate::settings::ThemeKind;
 
 pub const CALM_ACCENTS: [u32; 4] = [0x6e8b77, 0x7a8fa6, 0xb07d62, 0x8a7fa0];
 pub const DUSK_ACCENTS: [u32; 4] = [0x9db4ff, 0x7fd1c7, 0xf2c27b, 0xe8a5b8];
+pub const DAYLIGHT_ACCENTS: [u32; 4] = [0x2f6fde, 0x0f8f86, 0xb04a8c, 0xc2611f];
+pub const MIDNIGHT_ACCENTS: [u32; 4] = [0x6fa8ff, 0x4fd1b0, 0xf08ac0, 0xf5b74f];
 
 /// Colour schemes of the Classic theme: blue, olive, silver and plum.
 pub struct ClassicScheme {
@@ -110,6 +112,8 @@ pub const CALM_FONT: &str = "Inter|Segoe UI Variable Text|Segoe UI";
 pub const DUSK_FONT: &str = "DM Sans|Segoe UI Variable Text|Segoe UI";
 pub const MIST_FONT: &str = "Manrope|Segoe UI Variable Text|Segoe UI";
 pub const AURORA_FONT: &str = "Sora|Segoe UI Variable Display|Segoe UI";
+/// Daylight and Midnight: the Windows 11 look.
+pub const ELEVEN_FONT: &str = "Segoe UI Variable Text|Segoe UI";
 
 /// Colours of the dock-style themes (Calm, Mist, Aurora): their bottom dock,
 /// launcher, calendar, tooltips and settings share one layout.
@@ -178,11 +182,41 @@ pub const AURORA_PAL: Pal = Pal {
     tiles: [0x1f3a4a, 0x2c2a55, 0x1e3350, 0x35284d],
 };
 
-/// The palette of a dock-style theme (Calm's for the others).
+pub const DAYLIGHT_PAL: Pal = Pal {
+    dark: false,
+    ink: 0x1b2433,
+    ink2: 0x5a6478,
+    panel: 0xf4f6fa,
+    panel_a: 0.88,
+    window: 0xf9fafc,
+    field: 0xeef1f6,
+    sel: 0xe3e9f3,
+    chip_hov: 0xdde3ee,
+    radius: 8.0,
+    tiles: [0xe1eafb, 0xfbe4f0, 0xdcf1ee, 0xfbeadb],
+};
+
+pub const MIDNIGHT_PAL: Pal = Pal {
+    dark: true,
+    ink: 0xe8ecf5,
+    ink2: 0xaab3c8,
+    panel: 0x101420,
+    panel_a: 0.84,
+    window: 0x1c2130,
+    field: 0x272d3e,
+    sel: 0x2c3449,
+    chip_hov: 0x343c55,
+    radius: 8.0,
+    tiles: [0x24365a, 0x3a2448, 0x1d3f3a, 0x40331c],
+};
+
+/// The palette of a modern theme (Calm's for the others).
 pub fn pal(t: ThemeKind) -> &'static Pal {
     match t {
         ThemeKind::Mist => &MIST_PAL,
         ThemeKind::Aurora => &AURORA_PAL,
+        ThemeKind::Daylight => &DAYLIGHT_PAL,
+        ThemeKind::Midnight => &MIDNIGHT_PAL,
         _ => &CALM_PAL,
     }
 }
@@ -203,6 +237,7 @@ pub fn font_family(t: ThemeKind) -> &'static str {
         ThemeKind::Dusk => DUSK_FONT,
         ThemeKind::Mist => MIST_FONT,
         ThemeKind::Aurora => AURORA_FONT,
+        ThemeKind::Daylight | ThemeKind::Midnight => ELEVEN_FONT,
     }
 }
 
@@ -308,6 +343,37 @@ pub fn draw_wallpaper(cv: &Canvas, t: ThemeKind, accent: C, w: f32, h: f32, tx: 
                 .m(0.0, 760.0).l(180.0, 700.0).l(320.0, 740.0).l(520.0, 680.0).l(720.0, 730.0).l(900.0, 690.0)
                 .l(1100.0, 740.0).l(1280.0, 700.0).l(1440.0, 730.0).l(1440.0, 900.0).l(0.0, 900.0).z().done();
             cv.fill_path(&hills, hex(0x050815));
+        }
+        ThemeKind::Daylight => {
+            // a pale sky and three soft ribbons, the top one in the accent
+            cv.grad(full, 0.0, (0.0, 0.0), (0.0, 900.0), &[(0.0, hex(0xd9e6f6)), (1.0, hex(0xf3efe9))]);
+            cv.glow(1180.0, 180.0, 620.0, 360.0, accent.with_a(0.16));
+            let r1 = Path::new()
+                .m(-40.0, 560.0).c(220.0, 470.0, 420.0, 640.0, 700.0, 560.0).c(980.0, 480.0, 1180.0, 380.0, 1480.0, 470.0)
+                .l(1480.0, 900.0).l(-40.0, 900.0).z().done();
+            cv.fill_path_grad(&r1, (0.0, 0.0), (1440.0, 0.0), &[(0.0, accent.with_a(0.10)), (1.0, accent.with_a(0.42))]);
+            let r2 = Path::new()
+                .m(-40.0, 650.0).c(260.0, 580.0, 520.0, 720.0, 820.0, 650.0).c(1120.0, 580.0, 1240.0, 520.0, 1480.0, 600.0)
+                .l(1480.0, 900.0).l(-40.0, 900.0).z().done();
+            cv.fill_path(&r2, hexa(0xffffff, 0.55));
+            let r3 = Path::new()
+                .m(-40.0, 730.0).c(300.0, 690.0, 560.0, 780.0, 900.0, 730.0).c(1240.0, 680.0, 1300.0, 660.0, 1480.0, 700.0)
+                .l(1480.0, 900.0).l(-40.0, 900.0).z().done();
+            cv.fill_path(&r3, accent.with_a(0.18));
+        }
+        ThemeKind::Midnight => {
+            // deep blue night, an accent glow, a violet one and fine light lines
+            cv.fill(full, hex(0x0d111c));
+            cv.glow(1120.0, 270.0, 860.0, 540.0, accent.with_a(0.5));
+            cv.glow(216.0, 765.0, 800.0, 500.0, hexa(0x3a2a6e, 0.8));
+            for k in 0..4 {
+                let d = k as f32 * 30.0;
+                let p = Path::new()
+                    .m(-50.0, 700.0 + d).c(300.0, 520.0 + d, 600.0, 760.0 + d, 900.0, 560.0 + d)
+                    .c(1200.0, 360.0 + d, 1300.0, 300.0 + d, 1500.0, 360.0 + d)
+                    .done();
+                cv.stroke_path(&p, hexa(0xffffff, 0.06), 1.2);
+            }
         }
     }
 }

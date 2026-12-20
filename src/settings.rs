@@ -19,6 +19,10 @@ pub enum ThemeKind {
     Dusk,
     Mist,
     Aurora,
+    /// Windows 11 style, light.
+    Daylight,
+    /// Windows 11 style, dark.
+    Midnight,
 }
 
 /// What the desktop shows.
@@ -53,6 +57,10 @@ pub struct Settings {
     pub accent_classic: usize,
     pub accent_mist: usize,
     pub accent_aurora: usize,
+    #[serde(default)]
+    pub accent_daylight: usize,
+    #[serde(default)]
+    pub accent_midnight: usize,
     pub start_with_windows: bool,
     /// Recently launched apps (most recent first).
     pub recent: Vec<RecentItem>,
@@ -92,6 +100,8 @@ impl Default for Settings {
             accent_classic: 0,
             accent_mist: 0,
             accent_aurora: 0,
+            accent_daylight: 0,
+            accent_midnight: 0,
             start_with_windows: false,
             recent: Vec::new(),
             desk_pos: Default::default(),
