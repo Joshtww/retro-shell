@@ -116,6 +116,83 @@ fn glyph_search(cv: &Canvas, x: f32, y: f32, c: C) {
     cv.line(x + 10.8, y + 10.8, x + 14.0, y + 14.0, c, 1.6);
 }
 
+/// A circular arc as a path (angles in degrees, clockwise on screen; at most 90° apart).
+fn arc(cx: f32, cy: f32, r: f32, a0: f32, a1: f32) -> crate::gfx::Path {
+    let (a0, a1) = (a0.to_radians(), a1.to_radians());
+    let k = 4.0 / 3.0 * ((a1 - a0) / 4.0).tan();
+    let (x0, y0) = (cx + r * a0.cos(), cy + r * a0.sin());
+    let (x3, y3) = (cx + r * a1.cos(), cy + r * a1.sin());
+    crate::gfx::Path::new()
+        .m(x0, y0)
+        .c(x0 - k * r * a0.sin(), y0 + k * r * a0.cos(), x3 + k * r * a1.sin(), y3 - k * r * a1.cos(), x3, y3)
+        .done()
+}
+
+/// Wi-Fi fan: `lit` of its three arcs drawn in `c`, the rest faint.
+fn glyph_wifi(cv: &Canvas, cx: f32, cy: f32, lit: usize, c: C) {
+    let by = cy + 5.5;
+    cv.fill_circle(cx, by, 1.6, c);
+    for (i, r) in [4.5f32, 8.0, 11.5].iter().enumerate() {
+        let col = if i < lit { c } else { c.with_a(c.a * 0.3) };
+        cv.stroke_path(&arc(cx, by, *r, 225.0, 315.0), col, 1.7);
+    }
+}
+
+/// Network cable plug.
+fn glyph_ethernet(cv: &Canvas, cx: f32, cy: f32, c: C) {
+    cv.stroke_rr(R::new(cx - 6.0, cy - 2.0, 12.0, 8.5), 1.5, c, 1.5);
+    cv.line(cx, cy - 2.0, cx, cy - 7.5, c, 1.6);
+    for dx in [-3.0, 0.0, 3.0] {
+        cv.line(cx + dx, cy + 3.0, cx + dx, cy + 5.0, c, 1.2);
+    }
+}
+
+/// Not connected: a globe, struck through.
+fn glyph_no_net(cv: &Canvas, cx: f32, cy: f32, c: C) {
+    cv.stroke_circle(cx, cy, 6.5, c, 1.4);
+    cv.line(cx - 6.5, cy, cx + 6.5, cy, c.with_a(c.a * 0.6), 1.0);
+    cv.stroke_path(&arc(cx + 6.0, cy, 8.5, 135.0, 225.0), c.with_a(c.a * 0.6), 1.0);
+    cv.line(cx - 7.5, cy + 7.5, cx + 7.5, cy - 7.5, c, 1.6);
+}
+
+/// Speaker with sound waves for the level (0..1), or a cross when muted.
+fn glyph_speaker(cv: &Canvas, cx: f32, cy: f32, level: f32, mute: bool, c: C) {
+    let x = cx - 3.0;
+    let body = crate::gfx::Path::new()
+        .m(x - 6.0, cy - 2.6)
+        .l(x - 3.0, cy - 2.6)
+        .l(x + 1.5, cy - 6.5)
+        .l(x + 1.5, cy + 6.5)
+        .l(x - 3.0, cy + 2.6)
+        .l(x - 6.0, cy + 2.6)
+        .z()
+        .done();
+    cv.fill_path(&body, c);
+    if mute {
+        cv.line(x + 5.0, cy - 3.0, x + 11.0, cy + 3.0, c, 1.6);
+        cv.line(x + 5.0, cy + 3.0, x + 11.0, cy - 3.0, c, 1.6);
+        return;
+    }
+    let waves = if level <= 0.001 { 0 } else if level < 0.34 { 1 } else if level < 0.67 { 2 } else { 3 };
+    for (i, r) in [4.5f32, 8.0, 11.5].iter().enumerate() {
+        let col = if i < waves { c } else { c.with_a(c.a * 0.25) };
+        cv.stroke_path(&arc(x + 1.5, cy, *r, -40.0, 40.0), col, 1.5);
+    }
+}
+
+/// The Bluetooth rune.
+fn glyph_bt(cv: &Canvas, cx: f32, cy: f32, c: C) {
+    let p = crate::gfx::Path::new()
+        .m(cx - 4.5, cy - 4.0)
+        .l(cx + 4.0, cy + 3.5)
+        .l(cx, cy + 7.5)
+        .l(cx, cy - 7.5)
+        .l(cx + 4.0, cy - 3.5)
+        .l(cx - 4.5, cy + 4.0)
+        .done();
+    cv.stroke_path(&p, c, 1.6);
+}
+
 fn glyph_folder(cv: &Canvas, x: f32, y: f32, s: f32) {
     let k = s / 40.0;
     let p = Path::new()
@@ -454,6 +531,29 @@ impl App {
 
     /// Icons to show in a bar with room for `max` slots; the last slot becomes
     /// an overflow chevron when there are more.
+    /// The network glyph for the connection in use.
+    fn draw_net_glyph(&self, cv: &Canvas, cx: f32, cy: f32, c: C) {
+        use crate::sysctl::NetKind;
+        let n = &self.sys.net;
+        match n.kind {
+            NetKind::Wifi => glyph_wifi(cv, cx, cy, ((n.bars as usize + 1) / 2).clamp(1, 3), c),
+            NetKind::Ethernet | NetKind::Other => glyph_ethernet(cv, cx, cy, c),
+            NetKind::None => glyph_no_net(cv, cx, cy, c),
+        }
+    }
+
+    /// The bar's network and speaker icons: one button that opens Quick Settings.
+    fn draw_sys_btn(&self, dc: &mut Dc, r: R, ink: C, hov: C, radius: f32) {
+        if dc.hov(&Hit::Quick) || self.quick_open() {
+            dc.cv.fill_rr(r, radius, hov);
+        }
+        let cy = r.y + r.h / 2.0;
+        self.draw_net_glyph(dc.cv, r.x + r.w * 0.3, cy, ink);
+        let (level, mute) = self.vol.as_ref().map_or((0.0, true), |v| (v.0, v.1));
+        glyph_speaker(dc.cv, r.x + r.w * 0.72, cy, level, mute, ink);
+        dc.hit(r, Hit::Quick);
+    }
+
     fn tray_items(&self, dc: &Dc, max: usize) -> (Vec<TrayIcon>, bool) {
         if dc.mon != 0 {
             return (vec![], false);
@@ -548,6 +648,154 @@ impl App {
     }
 
     /// The clock's calendar flyout.
+    /// Quick Settings: Wi-Fi (or network) and Bluetooth tiles, the volume slider, links to settings.
+    pub fn draw_quick(&self, dc: &mut Dc) {
+        use crate::sysctl::NetKind;
+        dc.ui();
+        let t = self.settings.theme;
+        let fam = font_family(t);
+        let (lw, lh) = dc.logical();
+        let accent = self.accent();
+        let cs = classic_scheme(self.settings.accent_classic);
+        // (bg, ink, dim ink, hover wash, border, tile, ink on an "on" tile)
+        let (bg, ink, dim, hov, border, tile, on_ink) = match t {
+            ThemeKind::Classic => (hex(0xffffff), hex(0x000000), hex(0x5a5a5a), hexa(cs.sel, 0.16), hex(cs.tray_edge), hex(0xeef1f7), hex(0xffffff)),
+            ThemeKind::Dusk => (hex(0x1a2033), hex(DUSK_TEXT), hexa(DUSK_TEXT, 0.6), hexa(0xffffff, 0.08), hexa(0xffffff, 0.14), hexa(0xffffff, 0.06), hex(DUSK_GROUND)),
+            _ => {
+                let p = pal(t);
+                let line = if p.dark { 0xffffff } else { p.ink };
+                let on_ink = if t == ThemeKind::Aurora { hex(0x070b1c) } else { hex(0xffffff) };
+                (hex(p.window), hex(p.ink), hex(p.ink2), hexa(line, 0.08), hexa(line, 0.12), hex(p.field), on_ink)
+            }
+        };
+        let (pad, rad) = match t {
+            ThemeKind::Classic => (12.0, 3.0),
+            ThemeKind::Mist => (16.0, 16.0),
+            _ => (16.0, 12.0),
+        };
+        dc.cv.fill(R::new(0.0, 0.0, lw, lh), bg);
+        dc.cv.stroke_rr(R::new(0.5, 0.5, lw - 1.0, lh - 1.0), if t == ThemeKind::Classic { 0.0 } else { 8.0 }, border, 1.0);
+        let f_name = Font::new(fam, 13.0, 600);
+        let f_small = Font::new(fam, 11.5, 400);
+
+        // tiles
+        let n = self.sys.net.clone();
+        let wifi = self.sys.wifi;
+        let net_name = match (wifi, n.kind) {
+            (Some(_), _) => "Wi-Fi",
+            (None, NetKind::Ethernet) => "Ethernet",
+            _ => "Network",
+        };
+        let net_on = wifi.unwrap_or(n.kind != NetKind::None);
+        let net_status = if wifi == Some(false) {
+            "Off".to_string()
+        } else if n.kind == NetKind::None {
+            "Not connected".to_string()
+        } else {
+            let what = if n.kind == NetKind::Wifi && !n.name.is_empty() { n.name.clone() } else { "Connected".into() };
+            if n.internet { what } else { format!("{what} · no internet") }
+        };
+        let bt = self.sys.bt;
+        let bt_status = match bt {
+            None => "Not available",
+            Some(true) => "On",
+            Some(false) => "Off",
+        };
+        let tw = (lw - 2.0 * pad - 10.0) / 2.0;
+        let th = 72.0;
+        let tiles = [
+            (R::new(pad, pad, tw, th), net_name.to_string(), net_status, net_on, Hit::QNet, Hit::QNetMore, 0),
+            (R::new(pad + tw + 10.0, pad, tw, th), "Bluetooth".to_string(), bt_status.to_string(), bt == Some(true), Hit::QBt, Hit::QBtMore, 1),
+        ];
+        for (r, name, status, on, main, more, which) in tiles {
+            let fill = if on { accent } else { tile };
+            dc.cv.fill_rr(r, rad, fill);
+            if !on && t == ThemeKind::Classic {
+                dc.cv.stroke_rr(r, rad, hex(cs.side_edge), 1.0);
+            }
+            let fg = if on { on_ink } else { ink };
+            let mr = R::new(r.x, r.y, r.w - 30.0, r.h);
+            let ar = R::new(r.right() - 30.0, r.y, 30.0, r.h);
+            let wash = if on { hexa(if on_ink.r > 0.5 { 0xffffff } else { 0x000000 }, 0.14) } else { hov };
+            let disabled = which == 1 && bt.is_none();
+            if !disabled && dc.hov(&main) {
+                dc.cv.fill_rr(mr, rad, wash);
+            }
+            if dc.hov(&more) {
+                dc.cv.fill_rr(ar, rad, wash);
+            }
+            dc.cv.fill(R::new(ar.x, r.y + 14.0, 1.0, r.h - 28.0), fg.with_a(0.25));
+            let (gx, gy) = (r.x + 22.0, r.y + 20.0);
+            if which == 0 {
+                match (wifi, n.kind) {
+                    (Some(false), _) => glyph_wifi(dc.cv, gx, gy, 0, fg),
+                    (Some(true), NetKind::None) => glyph_wifi(dc.cv, gx, gy, 0, fg),
+                    _ => self.draw_net_glyph(dc.cv, gx, gy, fg),
+                }
+            } else {
+                glyph_bt(dc.cv, gx, gy, if disabled { fg.with_a(0.4) } else { fg });
+            }
+            dc.cv.text(&name, R::new(r.x + 12.0, r.y + 32.0, r.w - 48.0, 18.0), &f_name, fg, Align::Left);
+            dc.cv.text(&status, R::new(r.x + 12.0, r.y + 50.0, r.w - 48.0, 16.0), &f_small, fg.with_a(0.8), Align::Left);
+            let (cx, cy) = (ar.x + 15.0, r.y + r.h / 2.0);
+            dc.cv.line(cx - 2.0, cy - 4.0, cx + 2.0, cy, fg, 1.5);
+            dc.cv.line(cx + 2.0, cy, cx - 2.0, cy + 4.0, fg, 1.5);
+            if !disabled {
+                dc.hit(mr, main);
+            }
+            dc.hit(ar, more);
+        }
+
+        // volume
+        let vy = pad + th + 18.0;
+        let (level, mute, dev) = match &self.vol {
+            Some((l, m, d)) => (*l, *m, d.clone()),
+            None => (0.0, true, "No sound output".to_string()),
+        };
+        let mb = R::new(pad, vy, 36.0, 36.0);
+        if dc.hov(&Hit::QMute) {
+            dc.cv.fill_rr(mb, rad.min(10.0), hov);
+        }
+        glyph_speaker(dc.cv, mb.x + 18.0, mb.y + 18.0, level, mute, ink);
+        dc.hit(mb, Hit::QMute);
+        let tx = pad + 50.0;
+        let tr_w = lw - pad - 46.0 - tx;
+        self.vol_track.set((tx, tr_w));
+        let cy = vy + 18.0;
+        let fillc = if mute { dim } else { accent };
+        dc.cv.fill_rr(R::new(tx, cy - 2.0, tr_w, 4.0), 2.0, ink.with_a(0.18));
+        let kx = tx + tr_w * level.clamp(0.0, 1.0);
+        dc.cv.fill_rr(R::new(tx, cy - 2.0, kx - tx, 4.0), 2.0, fillc);
+        let big = dc.hov(&Hit::QVol);
+        dc.cv.fill_circle(kx, cy, if big { 9.0 } else { 8.0 }, fillc);
+        dc.cv.stroke_circle(kx, cy, if big { 9.0 } else { 8.0 }, bg, 2.0);
+        dc.hit(R::new(tx - 10.0, vy, tr_w + 20.0, 36.0), Hit::QVol);
+        let pct = format!("{}", (level * 100.0).round() as i32);
+        dc.cv.text(&pct, R::new(lw - pad - 38.0, vy, 38.0, 36.0), &Font::new(fam, 12.5, 500), ink, Align::Right);
+        dc.cv.text(&dev, R::new(tx, vy + 38.0, lw - pad - tx, 16.0), &f_small, dim, Align::Left);
+
+        // footer: the connection, and sound settings
+        let fy = lh - 44.0;
+        dc.cv.fill(R::new(0.0, fy, lw, 1.0), border);
+        if t == ThemeKind::Classic {
+            dc.cv.fill(R::new(1.0, fy + 1.0, lw - 2.0, lh - fy - 2.0), hex(cs.side));
+        }
+        let fr = R::new(lw - pad - 120.0, fy + 8.0, 120.0, 28.0);
+        if dc.hov(&Hit::QSound) {
+            dc.cv.fill_rr(fr, rad.min(8.0), hov);
+        }
+        dc.cv.text("Sound settings  ›", fr, &f_small, ink, Align::Center);
+        dc.hit(fr, Hit::QSound);
+        self.draw_net_glyph(dc.cv, pad + 9.0, fy + 22.0, dim);
+        let summary = match n.kind {
+            NetKind::None => "No internet connection".to_string(),
+            NetKind::Wifi => format!("Wi-Fi{}", if n.name.is_empty() { String::new() } else { format!(": {}", n.name) }),
+            NetKind::Ethernet => if n.internet { "Ethernet: connected".into() } else { "Ethernet: no internet".into() },
+            NetKind::Other => n.name.clone(),
+        };
+        dc.cv.text(&summary, R::new(pad + 24.0, fy, fr.x - pad - 28.0, 44.0), &f_small, dim, Align::Left);
+    }
+
     pub fn draw_cal_flyout(&self, dc: &mut Dc) {
         use crate::calendar;
         dc.ui();
@@ -760,11 +1008,13 @@ impl App {
         let tw = dc.cv.measure(&clock, &cf);
         let (items, over) = self.tray_items(dc, 12);
         let iw = self.tray_width(&items, over, 22.0);
-        let tray_w = 14.0 + iw + 18.0 + 10.0 + tw + 14.0;
+        let tray_w = 14.0 + iw + 44.0 + 18.0 + 10.0 + tw + 14.0;
         let tr = R::new(lw - tray_w, 0.0, tray_w, lh);
         dc.cv.vgrad(tr, 0.0, &[(0.0, hex(cs.tray[0])), (0.1, hex(cs.tray[1])), (1.0, hex(cs.tray[2]))]);
         dc.cv.line(tr.x + 0.5, 0.0, tr.x + 0.5, lh, hex(cs.tray_edge), 1.0);
         self.draw_tray(dc, &items, over, tr.x + 8.0, lh / 2.0, 16.0, 22.0, hexa(cs.fg, 0.2), 3.0, hex(cs.fg));
+        self.draw_sys_btn(dc, R::new(tr.x + 8.0 + iw, (lh - 26.0) / 2.0, 42.0, 26.0), hex(cs.fg), hexa(cs.fg, 0.2), 3.0);
+        let iw = iw + 44.0;
         let gr = R::new(tr.x + 10.0 + iw, (lh - 24.0) / 2.0, 24.0, 24.0);
         if dc.hov(&Hit::SettingsBtn) {
             dc.cv.fill_rr(gr, 4.0, hexa(cs.fg, 0.2));
@@ -775,8 +1025,8 @@ impl App {
         }
         dc.hit(gr, Hit::SettingsBtn);
         let cr = R::new(tr.x + 38.0 + iw, 4.0, tw + 12.0, lh - 8.0);
-        if dc.hov(&Hit::Clock) || self.cal_visible {
-            dc.cv.fill_rr(cr, 3.0, hexa(cs.fg, if self.cal_visible { 0.22 } else { 0.14 }));
+        if dc.hov(&Hit::Clock) || self.cal_open() {
+            dc.cv.fill_rr(cr, 3.0, hexa(cs.fg, if self.cal_open() { 0.22 } else { 0.14 }));
         }
         dc.cv.text(&clock, R::new(tr.x + 42.0 + iw, 0.0, tw + 4.0, lh), &cf, hex(cs.fg), Align::Left);
         dc.hit(cr, Hit::Clock);
@@ -964,11 +1214,13 @@ impl App {
         }
         let (items, over) = self.tray_items(dc, 10);
         let iw = self.tray_width(&items, over, 32.0);
-        let pw = 18.0 + iw + 24.0 + 12.0 + tw + 18.0;
+        let pw = 18.0 + iw + 60.0 + 24.0 + 12.0 + tw + 18.0;
         let pill = R::new(lw - 20.0 - pw, lh - 20.0 - 64.0, pw, 64.0);
         dc.cv.fill_rr(pill, rad, hexa(p.panel, p.panel_a));
         dc.cv.stroke_rr(pill, rad, edge, 1.0);
         self.draw_tray(dc, &items, over, pill.x + 12.0, pill.y + 32.0, 20.0, 32.0, hov, 10.0, ink);
+        self.draw_sys_btn(dc, R::new(pill.x + 12.0 + iw, pill.y + 14.0, 58.0, 36.0), ink, hov, 10.0);
+        let iw = iw + 60.0;
         let gr = R::new(pill.x + 12.0 + iw, pill.y + 14.0, 36.0, 36.0);
         if dc.hov(&Hit::SettingsBtn) {
             dc.cv.fill_rr(gr, 10.0, hov);
@@ -979,7 +1231,7 @@ impl App {
         }
         dc.hit(gr, Hit::SettingsBtn);
         let cr = R::new(pill.x + 50.0 + iw, pill.y + 10.0, tw + 14.0, 44.0);
-        if dc.hov(&Hit::Clock) || self.cal_visible {
+        if dc.hov(&Hit::Clock) || self.cal_open() {
             dc.cv.fill_rr(cr, 10.0, hov);
         }
         if t == ThemeKind::Mist {
@@ -1010,7 +1262,7 @@ impl App {
         let cfont = Font::new(fam, 13.0, 500);
         let cw = dc.cv.measure(&clock, &cfont) + 20.0;
         let cr = R::new(lw - 8.0 - cw, (lh - 28.0) / 2.0, cw, 28.0);
-        if dc.hov(&Hit::Clock) || self.cal_visible {
+        if dc.hov(&Hit::Clock) || self.cal_open() {
             dc.cv.fill_rr(cr, 8.0, hexa(0xffffff, 0.12));
         }
         dc.cv.text(&clock, cr, &cfont, ink, Align::Center);
@@ -1024,10 +1276,12 @@ impl App {
             dc.cv.fill_circle(gr.right() - 3.0, gr.y + 4.0, 3.5, hex(0xff8c1a)); // update waiting
         }
         dc.hit(gr, Hit::SettingsBtn);
+        let qr = R::new(gr.x - 4.0 - 52.0, (lh - 28.0) / 2.0, 52.0, 28.0);
+        self.draw_sys_btn(dc, qr, ink, hexa(0xffffff, 0.12), 8.0);
         let (items, over) = self.tray_items(dc, 14);
         let iw = self.tray_width(&items, over, 30.0);
-        self.draw_tray(dc, &items, over, gr.x - 8.0 - iw, lh / 2.0, 18.0, 30.0, hexa(0xffffff, 0.12), 8.0, ink);
-        let title_w = (gr.x - 8.0 - iw - 32.0).max(80.0);
+        self.draw_tray(dc, &items, over, qr.x - 8.0 - iw, lh / 2.0, 18.0, 30.0, hexa(0xffffff, 0.12), 8.0, ink);
+        let title_w = (qr.x - 8.0 - iw - 32.0).max(80.0);
         dc.cv.text(&active, R::new(16.0, 0.0, title_w, lh), &Font::new(fam, 13.0, 600), ink, Align::Left);
     }
 
@@ -1047,15 +1301,17 @@ impl App {
         let cfont = Font::new(fam, 13.0, 500);
         let cw = dc.cv.measure(&center, &cfont) + 20.0;
         let cr = R::new(lw / 2.0 - cw / 2.0, (lh - 28.0) / 2.0, cw, 28.0);
-        if dc.hov(&Hit::Clock) || self.cal_visible {
+        if dc.hov(&Hit::Clock) || self.cal_open() {
             dc.cv.fill_rr(cr, 8.0, hexa(0xffffff, 0.12));
         }
         dc.cv.text(&center, R::new(lw / 2.0 - 150.0, 0.0, 300.0, lh), &cfont, hex(DUSK_TEXT), Align::Center);
         dc.hit(cr, Hit::Clock);
         let gr = R::new(lw - 16.0 - 28.0, (lh - 28.0) / 2.0, 28.0, 28.0);
+        let qr = R::new(gr.x - 4.0 - 52.0, (lh - 28.0) / 2.0, 52.0, 28.0);
+        self.draw_sys_btn(dc, qr, hex(DUSK_TEXT), hexa(0xffffff, 0.12), 8.0);
         let (items, over) = self.tray_items(dc, 14);
         let iw = self.tray_width(&items, over, 30.0);
-        self.draw_tray(dc, &items, over, gr.x - 8.0 - iw, lh / 2.0, 18.0, 30.0, hexa(0xffffff, 0.12), 8.0, hex(DUSK_TEXT));
+        self.draw_tray(dc, &items, over, qr.x - 8.0 - iw, lh / 2.0, 18.0, 30.0, hexa(0xffffff, 0.12), 8.0, hex(DUSK_TEXT));
         if dc.hov(&Hit::SettingsBtn) {
             dc.cv.fill_rr(gr, 8.0, hexa(0xffffff, 0.12));
         }

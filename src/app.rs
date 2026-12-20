@@ -169,6 +169,25 @@ pub enum Hit {
     CalPrev,
     CalNext,
     CalToday,
+    /// The bar's network and speaker icons (click: Quick Settings).
+    Quick,
+    /// Quick Settings: Wi-Fi (or network) tile and its settings arrow.
+    QNet,
+    QNetMore,
+    /// Bluetooth tile and its settings arrow.
+    QBt,
+    QBtMore,
+    /// Speaker button (mute), volume slider, sound settings.
+    QMute,
+    QVol,
+    QSound,
+}
+
+/// What the flyout window by the clock shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flyout {
+    Calendar,
+    Quick,
 }
 
 /// Desktop icon grid of the primary monitor as last drawn (logical px).
@@ -227,6 +246,8 @@ pub enum Cmd {
     ChooseWallpaper,
     /// Show / hide the calendar for the bar on this monitor.
     ToggleCalendar(usize),
+    /// Show / hide Quick Settings (network, Bluetooth, volume) for the bar on this monitor.
+    ToggleQuick(usize),
     HideCalendar,
     Launch(String, String),
     TaskClick(isize),
@@ -289,7 +310,16 @@ pub struct App {
     pub calendar: HWND,
     /// The Windows desktop background (file, stamp) as last read.
     pub win_wall: (String, u64),
+    /// The flyout by the clock is open (calendar or Quick Settings, see `flyout`).
     pub cal_visible: bool,
+    pub flyout: Flyout,
+    /// Network and radios as last read; speaker level, mute and device.
+    pub sys: crate::sysctl::Status,
+    pub vol: Option<(f32, bool, String)>,
+    /// Dragging the volume slider.
+    vol_drag: bool,
+    /// The volume slider's track in the flyout (logical x, width).
+    pub vol_track: std::cell::Cell<(f32, f32)>,
     cal_hidden_at: Instant,
     cal_mon: usize,
     /// Month the calendar shows (year, 1-12).
@@ -638,6 +668,11 @@ pub fn run() -> i32 {
         calendar,
         win_wall: programs::windows_wallpaper(),
         cal_visible: false,
+        flyout: Flyout::Calendar,
+        sys: Default::default(),
+        vol: crate::sysctl::volume(),
+        vol_drag: false,
+        vol_track: std::cell::Cell::new((0.0, 1.0)),
         cal_hidden_at: Instant::now(),
         cal_mon: 0,
         cal_month: (st.wYear as i32, st.wMonth as u32),
@@ -685,6 +720,7 @@ pub fn run() -> i32 {
         started: Instant::now(),
     };
     APP.with(|a| *a.borrow_mut() = Some(app));
+    crate::sysctl::refresh(key(ctrl));
 
     // Program scan in the background.
     {
@@ -783,19 +819,8 @@ fn run_cmd(c: Cmd) {
     match c {
         Cmd::RedrawAll => redraw_all(),
         Cmd::ChooseWallpaper => choose_wallpaper(),
-        Cmd::ToggleCalendar(mon) => {
-            let Some((vis, recently, same)) =
-                with_app(|a| (a.cal_visible, a.cal_hidden_at.elapsed().as_millis() < 250, a.cal_mon == mon))
-            else {
-                return;
-            };
-            if vis && same {
-                run_cmd(Cmd::HideCalendar);
-            } else if vis || !(recently && same) {
-                // (just hidden by this very click taking focus away: leave it closed)
-                show_calendar(mon);
-            }
-        }
+        Cmd::ToggleCalendar(mon) => toggle_flyout(mon, Flyout::Calendar),
+        Cmd::ToggleQuick(mon) => toggle_flyout(mon, Flyout::Quick),
         Cmd::HideCalendar => {
             let h = with_app(|a| {
                 let was = a.cal_visible;
@@ -1352,6 +1377,27 @@ fn show_launcher() {
     redraw_bars();
 }
 
+fn toggle_flyout(mon: usize, mode: Flyout) {
+    let Some((vis, recently, same)) = with_app(|a| {
+        (a.cal_visible, a.cal_hidden_at.elapsed().as_millis() < 250, a.cal_mon == mon && a.flyout == mode)
+    }) else {
+        return;
+    };
+    if vis && same {
+        run_cmd(Cmd::HideCalendar);
+    } else if vis || !(recently && same) {
+        // (just hidden by this very click taking focus away: leave it closed)
+        show_calendar(mon, mode);
+    }
+}
+
+pub fn quick_size(t: ThemeKind) -> (f32, f32) {
+    match t {
+        ThemeKind::Classic => (320.0, 228.0),
+        _ => (352.0, 240.0),
+    }
+}
+
 pub fn calendar_size(t: ThemeKind) -> (f32, f32) {
     match t {
         ThemeKind::Classic => (300.0, 372.0),
@@ -1362,8 +1408,8 @@ pub fn calendar_size(t: ThemeKind) -> (f32, f32) {
     }
 }
 
-/// Open the calendar next to the clock of the bar on monitor `mi`, on this month.
-fn show_calendar(mi: usize) {
+/// Open the calendar (on this month) or Quick Settings by the clock of the bar on monitor `mi`.
+fn show_calendar(mi: usize, mode: Flyout) {
     run_cmd(Cmd::HideLauncher);
     let Some((h, r)) = with_app(|a| {
         let mi = mi.min(a.mons.len() - 1);
@@ -1371,6 +1417,11 @@ fn show_calendar(mi: usize) {
         a.cal_month = (st.wYear as i32, st.wMonth as u32);
         a.cal_visible = true;
         a.cal_mon = mi;
+        a.flyout = mode;
+        if mode == Flyout::Quick {
+            a.vol = crate::sysctl::volume();
+            crate::sysctl::refresh(key(a.ctrl));
+        }
         let m = a.mons[mi];
         let s = a.mon_scale(mi);
         if let Some(sf) = a.surfs.get_mut(&key(a.calendar)) {
@@ -1380,7 +1431,7 @@ fn show_calendar(mi: usize) {
                 sf.hits.clear();
             }
         }
-        let (cw, ch) = calendar_size(a.settings.theme);
+        let (cw, ch) = if mode == Flyout::Quick { quick_size(a.settings.theme) } else { calendar_size(a.settings.theme) };
         let (w, h) = ((cw * s).round() as i32, (ch * s).round() as i32);
         let (sw, sh) = m.size();
         let (ox, oy) = (m.rect.left, m.rect.top);
@@ -1388,6 +1439,8 @@ fn show_calendar(mi: usize) {
         let r = match a.settings.theme {
             ThemeKind::Classic => (ox + sw - w - px(2.0), oy + sh - px(40.0) - h - px(2.0), w, h),
             ThemeKind::Calm => (ox + sw - w - px(20.0), oy + sh - px(104.0) - h + px(8.0), w, h),
+            // Dusk's clock is in the middle of its top bar, its tray at the right
+            ThemeKind::Dusk if mode == Flyout::Quick => (ox + sw - w - px(12.0), oy + px(36.0) + px(8.0), w, h),
             ThemeKind::Dusk => (ox + (sw - w) / 2, oy + px(36.0) + px(8.0), w, h),
             ThemeKind::Mist => (ox + sw - w - px(20.0), oy + sh - px(104.0) - h + px(8.0), w, h),
             ThemeKind::Aurora => (ox + sw - w - px(12.0), oy + px(36.0) + px(8.0), w, h),
@@ -2215,6 +2268,7 @@ impl App {
                 Kind::Launcher => self.draw_launcher(&mut dc),
                 Kind::Settings => self.draw_settings(&mut dc),
                 Kind::Tip => self.draw_tip(&mut dc),
+                Kind::Calendar if self.flyout == Flyout::Quick => self.draw_quick(&mut dc),
                 Kind::Calendar => self.draw_cal_flyout(&mut dc),
                 Kind::Controller => {}
             }
@@ -2329,6 +2383,36 @@ impl App {
         (p.x, p.y)
     }
 
+    /// Set the speaker level from the cursor over the flyout's volume slider.
+    fn drag_volume(&mut self, h: isize, x: i32) {
+        let sc = self.surfs.get(&h).map(|s| self.mon_scale(s.mon)).unwrap_or(1.0);
+        let (tx, tw) = self.vol_track.get();
+        let level = ((x as f32 / sc - tx) / tw.max(1.0)).clamp(0.0, 1.0);
+        crate::sysctl::set_volume(level);
+        self.vol = crate::sysctl::volume();
+        unsafe {
+            let _ = InvalidateRect(Some(self.calendar), None, false);
+        }
+        self.redraw_own_bars();
+    }
+
+    /// Redraw every bar (from inside a handler, where `redraw_bars` can't reach the app).
+    fn redraw_own_bars(&self) {
+        for (b, _, _) in &self.bars {
+            unsafe {
+                let _ = InvalidateRect(Some(*b), None, false);
+            }
+        }
+    }
+
+    pub fn cal_open(&self) -> bool {
+        self.cal_visible && self.flyout == Flyout::Calendar
+    }
+
+    pub fn quick_open(&self) -> bool {
+        self.cal_visible && self.flyout == Flyout::Quick
+    }
+
     fn launch_prog(&self, i: usize) -> Vec<Cmd> {
         match self.programs.get(i) {
             Some(p) => vec![Cmd::Launch(p.target.clone(), p.name.clone())],
@@ -2343,7 +2427,7 @@ impl App {
         if kind != Some(Kind::Launcher) && hit != Hit::Start {
             cmds.push(Cmd::HideLauncher);
         }
-        if kind != Some(Kind::Calendar) && hit != Hit::Clock {
+        if kind != Some(Kind::Calendar) && hit != Hit::Clock && hit != Hit::Quick {
             cmds.push(Cmd::HideCalendar);
         }
         if right {
@@ -2371,6 +2455,39 @@ impl App {
                 let mon = self.surfs.get(&key(hwnd)).map_or(0, |s| s.mon);
                 cmds.push(Cmd::ToggleCalendar(mon));
             }
+            Hit::Quick => {
+                let mon = self.surfs.get(&key(hwnd)).map_or(0, |s| s.mon);
+                cmds.push(Cmd::ToggleQuick(mon));
+            }
+            Hit::QNet => match self.sys.wifi {
+                Some(on) => {
+                    self.sys.wifi = Some(!on);
+                    crate::sysctl::set_radio(true, !on, key(self.ctrl));
+                    cmds.push(Cmd::RedrawAll);
+                }
+                None => cmds.extend([Cmd::HideCalendar, Cmd::Launch("ms-settings:network-status".into(), String::new())]),
+            },
+            Hit::QNetMore => {
+                let page = if self.sys.wifi.is_some() { "ms-settings:network-wifi" } else { "ms-settings:network-status" };
+                cmds.extend([Cmd::HideCalendar, Cmd::Launch(page.into(), String::new())]);
+            }
+            Hit::QBt => {
+                if let Some(on) = self.sys.bt {
+                    self.sys.bt = Some(!on);
+                    crate::sysctl::set_radio(false, !on, key(self.ctrl));
+                    cmds.push(Cmd::RedrawAll);
+                }
+            }
+            Hit::QBtMore => cmds.extend([Cmd::HideCalendar, Cmd::Launch("ms-settings:bluetooth".into(), String::new())]),
+            Hit::QSound => cmds.extend([Cmd::HideCalendar, Cmd::Launch("ms-settings:sound".into(), String::new())]),
+            Hit::QMute => {
+                if let Some((_, m, _)) = &self.vol {
+                    crate::sysctl::set_mute(!*m);
+                }
+                self.vol = crate::sysctl::volume();
+                cmds.push(Cmd::RedrawAll);
+            }
+            Hit::QVol => {}
             Hit::CalPrev | Hit::CalNext => {
                 let d = if hit == Hit::CalPrev { -1 } else { 1 };
                 self.cal_month = crate::calendar::add_months(self.cal_month.0, self.cal_month.1, d);
@@ -2659,6 +2776,17 @@ impl App {
                             let _ = InvalidateRect(Some(self.calendar), None, false); // its clock shows seconds
                         }
                     }
+                    // speaker level (changed by keys or other apps) and, now and then, the network
+                    if !self.vol_drag {
+                        let v = crate::sysctl::volume();
+                        if v != self.vol {
+                            self.vol = v;
+                            self.redraw_own_bars();
+                        }
+                    }
+                    if st.wSecond % 5 == 0 {
+                        crate::sysctl::refresh(key(self.ctrl));
+                    }
                     // not every way of setting the Windows background broadcasts it
                     if st.wSecond % 2 == 0 && self.refresh_win_wall() {
                         self.win_wall_changed(true);
@@ -2683,6 +2811,18 @@ impl App {
                 (Some(LRESULT(0)), vec![])
             }
             WM_EXIT_REQ if kind == Kind::Controller => (Some(LRESULT(0)), vec![Cmd::Exit]),
+            crate::sysctl::WM_SYS_READY if kind == Kind::Controller => {
+                match crate::sysctl::take() {
+                    Some(s) if s != self.sys => {
+                        if (s.net.kind, s.wifi, s.bt) != (self.sys.net.kind, self.sys.wifi, self.sys.bt) {
+                            safety::log(&format!("sys: net {:?}, wifi {:?}, bluetooth {:?}", s.net.kind, s.wifi, s.bt));
+                        }
+                        self.sys = s;
+                        (Some(LRESULT(0)), vec![Cmd::RedrawAll])
+                    }
+                    _ => (Some(LRESULT(0)), vec![]),
+                }
+            }
             WM_UPDATE if kind == Kind::Controller => {
                 let msg = UPDATE_RESULT.lock().unwrap().take();
                 let cmds = match msg {
@@ -2805,6 +2945,21 @@ impl App {
                 }
                 (Some(LRESULT(0)), vec![])
             }
+            WM_MOUSEMOVE if self.vol_drag => {
+                self.drag_volume(h, x);
+                (Some(LRESULT(0)), vec![])
+            }
+            WM_LBUTTONUP if self.vol_drag => {
+                self.vol_drag = false;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                (Some(LRESULT(0)), vec![])
+            }
+            WM_CAPTURECHANGED if self.vol_drag => {
+                self.vol_drag = false;
+                (Some(LRESULT(0)), vec![])
+            }
             WM_MOUSEMOVE if self.drag.is_some() && kind == Kind::Desktop => {
                 let sc = self.surfs.get(&h).map(|s| self.mon_scale(s.mon)).unwrap_or(1.0);
                 if let Some(d) = self.drag.as_mut() {
@@ -2864,6 +3019,14 @@ impl App {
             WM_LBUTTONDOWN => {
                 let hit = self.hit_at(h, x, y);
                 let cmds = match hit {
+                    Some(Hit::QVol) => {
+                        self.vol_drag = true;
+                        unsafe {
+                            SetCapture(hwnd);
+                        }
+                        self.drag_volume(h, x);
+                        vec![]
+                    }
                     Some(Hit::Tray(id)) => {
                         let (sx, sy) = Self::screen_pt(hwnd, x, y);
                         vec![Cmd::HideLauncher, Cmd::TrayEvent(id, tray::Ev::LDown, sx, sy)]
@@ -2976,9 +3139,33 @@ impl App {
                 }
                 (None, vec![])
             }
+            WM_MOUSEWHEEL
+                if (kind == Kind::Calendar && self.flyout == Flyout::Quick)
+                    || (matches!(kind, Kind::Bar(_)) && self.surfs.get(&h).is_some_and(|s| s.hover == Some(Hit::Quick))) =>
+            {
+                // wheel over the speaker: volume up / down in steps of 2
+                let up = hiword(wp.0 as isize) > 0;
+                let cur = self.vol.as_ref().map_or(0.0, |v| v.0);
+                let next = ((cur * 50.0).round() + if up { 1.0 } else { -1.0 }) / 50.0;
+                crate::sysctl::set_volume(next.clamp(0.0, 1.0));
+                self.vol = crate::sysctl::volume();
+                (Some(LRESULT(0)), vec![Cmd::RedrawAll])
+            }
             WM_MOUSEWHEEL if kind == Kind::Calendar => {
                 let d = if hiword(wp.0 as isize) < 0 { 1 } else { -1 };
                 self.cal_month = crate::calendar::add_months(self.cal_month.0, self.cal_month.1, d);
+                (Some(LRESULT(0)), vec![Cmd::RedrawAll])
+            }
+            WM_KEYDOWN if kind == Kind::Calendar && self.flyout == Flyout::Quick => {
+                let step = match wp.0 as u16 {
+                    0x1B => return (Some(LRESULT(0)), vec![Cmd::HideCalendar]), // Esc
+                    0x26 | 0x27 => 1.0,                                          // Up, Right
+                    0x25 | 0x28 => -1.0,                                         // Left, Down
+                    _ => return (Some(LRESULT(0)), vec![]),
+                };
+                let cur = self.vol.as_ref().map_or(0.0, |v| v.0);
+                crate::sysctl::set_volume((((cur * 50.0).round() + step) / 50.0).clamp(0.0, 1.0));
+                self.vol = crate::sysctl::volume();
                 (Some(LRESULT(0)), vec![Cmd::RedrawAll])
             }
             WM_KEYDOWN if kind == Kind::Calendar => {

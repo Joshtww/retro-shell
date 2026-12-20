@@ -14,6 +14,7 @@ mod rename;
 mod safety;
 mod settings;
 mod shellmenu;
+mod sysctl;
 mod tasks;
 mod theme;
 mod tray;
@@ -104,6 +105,11 @@ fn main() {
             let ok = matches!((args.get(2), args.get(3)), (Some(e), Some(v)) if update::verify_file(e, v));
             println!("{}", if ok { "signature OK" } else { "signature BAD" });
             std::process::exit(if ok { 0 } else { 1 });
+        }
+        Some("--sys-status") => {
+            // diagnostics: what Quick Settings reads
+            println!("{}", sysctl::diagnose());
+            return;
         }
         Some("--check-update") => {
             match update::check() {
