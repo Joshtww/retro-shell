@@ -181,6 +181,10 @@ pub enum Hit {
     QMute,
     QVol,
     QSound,
+    /// The output device under the slider (click: list the outputs), back from the list, an output.
+    QDevices,
+    QDevBack,
+    QDev(usize),
 }
 
 /// What the flyout window by the clock shows.
@@ -318,6 +322,8 @@ pub struct App {
     pub vol: Option<(f32, bool, String)>,
     /// Dragging the volume slider.
     vol_drag: bool,
+    /// Quick Settings is listing the sound outputs (them, the default's id, scroll).
+    pub quick_devs: Option<(Vec<crate::sysctl::Output>, Option<String>, usize)>,
     /// The volume slider's track in the flyout (logical x, width).
     pub vol_track: std::cell::Cell<(f32, f32)>,
     cal_hidden_at: Instant,
@@ -672,6 +678,7 @@ pub fn run() -> i32 {
         sys: Default::default(),
         vol: crate::sysctl::volume(),
         vol_drag: false,
+        quick_devs: None,
         vol_track: std::cell::Cell::new((0.0, 1.0)),
         cal_hidden_at: Instant::now(),
         cal_mon: 0,
@@ -1418,6 +1425,7 @@ fn show_calendar(mi: usize, mode: Flyout) {
         a.cal_visible = true;
         a.cal_mon = mi;
         a.flyout = mode;
+        a.quick_devs = None;
         if mode == Flyout::Quick {
             a.vol = crate::sysctl::volume();
             crate::sysctl::refresh(key(a.ctrl));
@@ -2488,6 +2496,23 @@ impl App {
                 cmds.push(Cmd::RedrawAll);
             }
             Hit::QVol => {}
+            Hit::QDevices => {
+                let (v, cur) = crate::sysctl::outputs();
+                self.quick_devs = Some((v, cur, 0));
+                cmds.push(Cmd::RedrawAll);
+            }
+            Hit::QDevBack => {
+                self.quick_devs = None;
+                cmds.push(Cmd::RedrawAll);
+            }
+            Hit::QDev(i) => {
+                if let Some(o) = self.quick_devs.as_ref().and_then(|d| d.0.get(i)) {
+                    crate::sysctl::set_output(&o.id);
+                }
+                self.quick_devs = None;
+                self.vol = crate::sysctl::volume();
+                cmds.push(Cmd::RedrawAll);
+            }
             Hit::CalPrev | Hit::CalNext => {
                 let d = if hit == Hit::CalPrev { -1 } else { 1 };
                 self.cal_month = crate::calendar::add_months(self.cal_month.0, self.cal_month.1, d);
@@ -3139,6 +3164,15 @@ impl App {
                 }
                 (None, vec![])
             }
+            WM_MOUSEWHEEL if kind == Kind::Calendar && self.flyout == Flyout::Quick && self.quick_devs.is_some() => {
+                // scroll the list of outputs
+                let down = hiword(wp.0 as isize) < 0;
+                if let Some((v, _, top)) = self.quick_devs.as_mut() {
+                    let max = v.len().saturating_sub(crate::draw::QUICK_DEV_ROWS);
+                    *top = if down { (*top + 1).min(max) } else { top.saturating_sub(1) };
+                }
+                (Some(LRESULT(0)), vec![Cmd::RedrawAll])
+            }
             WM_MOUSEWHEEL
                 if (kind == Kind::Calendar && self.flyout == Flyout::Quick)
                     || (matches!(kind, Kind::Bar(_)) && self.surfs.get(&h).is_some_and(|s| s.hover == Some(Hit::Quick))) =>
@@ -3158,6 +3192,11 @@ impl App {
             }
             WM_KEYDOWN if kind == Kind::Calendar && self.flyout == Flyout::Quick => {
                 let step = match wp.0 as u16 {
+                    0x1B if self.quick_devs.is_some() => {
+                        // Esc: from the outputs back to the panel
+                        self.quick_devs = None;
+                        return (Some(LRESULT(0)), vec![Cmd::RedrawAll]);
+                    }
                     0x1B => return (Some(LRESULT(0)), vec![Cmd::HideCalendar]), // Esc
                     0x26 | 0x27 => 1.0,                                          // Up, Right
                     0x25 | 0x28 => -1.0,                                         // Left, Down

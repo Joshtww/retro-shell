@@ -116,6 +116,9 @@ fn glyph_search(cv: &Canvas, x: f32, y: f32, c: C) {
     cv.line(x + 10.8, y + 10.8, x + 14.0, y + 14.0, c, 1.6);
 }
 
+/// Rows the Quick Settings list of sound outputs shows at once.
+pub const QUICK_DEV_ROWS: usize = 5;
+
 /// A circular arc as a path (angles in degrees, clockwise on screen; at most 90° apart).
 fn arc(cx: f32, cy: f32, r: f32, a0: f32, a1: f32) -> crate::gfx::Path {
     let (a0, a1) = (a0.to_radians(), a1.to_radians());
@@ -668,7 +671,7 @@ impl App {
                 (hex(p.window), hex(p.ink), hex(p.ink2), hexa(line, 0.08), hexa(line, 0.12), hex(p.field), on_ink)
             }
         };
-        let (pad, rad) = match t {
+        let (pad, rad): (f32, f32) = match t {
             ThemeKind::Classic => (12.0, 3.0),
             ThemeKind::Mist => (16.0, 16.0),
             _ => (16.0, 12.0),
@@ -677,6 +680,45 @@ impl App {
         dc.cv.stroke_rr(R::new(0.5, 0.5, lw - 1.0, lh - 1.0), if t == ThemeKind::Classic { 0.0 } else { 8.0 }, border, 1.0);
         let f_name = Font::new(fam, 13.0, 600);
         let f_small = Font::new(fam, 11.5, 400);
+
+        if let Some((outs, cur, top)) = &self.quick_devs {
+            // the list of sound outputs
+            let br = R::new(pad - 4.0, pad - 4.0, 32.0, 32.0);
+            if dc.hov(&Hit::QDevBack) {
+                dc.cv.fill_rr(br, rad.min(8.0), hov);
+            }
+            let (cx, cy) = (br.x + 15.0, br.y + 16.0);
+            dc.cv.line(cx + 2.0, cy - 5.0, cx - 3.0, cy, ink, 1.6);
+            dc.cv.line(cx - 3.0, cy, cx + 2.0, cy + 5.0, ink, 1.6);
+            dc.hit(br, Hit::QDevBack);
+            dc.cv.text("Sound output", R::new(br.right() + 6.0, br.y, lw - br.right() - pad, 32.0), &f_name, ink, Align::Left);
+            let y0 = pad + 40.0;
+            if outs.is_empty() {
+                dc.cv.text("No sound outputs found", R::new(pad, y0, lw - 2.0 * pad, 34.0), &f_small, dim, Align::Left);
+            }
+            for (k, (i, o)) in outs.iter().enumerate().skip(*top).take(QUICK_DEV_ROWS).enumerate() {
+                let r = R::new(pad - 4.0, y0 + k as f32 * 36.0, lw - 2.0 * pad + 8.0, 34.0);
+                let on = cur.as_deref() == Some(o.id.as_str());
+                if dc.hov(&Hit::QDev(i)) {
+                    dc.cv.fill_rr(r, rad.min(8.0), hov);
+                }
+                if on {
+                    dc.cv.fill_rr(R::new(r.x + 2.0, r.y + 9.0, 3.0, 16.0), 1.5, accent);
+                }
+                glyph_speaker(dc.cv, r.x + 24.0, r.y + 17.0, 0.5, false, if on { ink } else { dim });
+                let f = if on { &f_name } else { &f_small };
+                dc.cv.text(&o.name, R::new(r.x + 44.0, r.y, r.w - 52.0, r.h), f, ink, Align::Left);
+                dc.hit(r, Hit::QDev(i));
+            }
+            if outs.len() > QUICK_DEV_ROWS {
+                // more below / above: a thin scroll mark
+                let h = lh - y0 - 8.0;
+                let frac = QUICK_DEV_ROWS as f32 / outs.len() as f32;
+                let pos = *top as f32 / outs.len() as f32;
+                dc.cv.fill_rr(R::new(lw - 5.0, y0 + h * pos, 3.0, h * frac), 1.5, dim.with_a(0.5));
+            }
+            return;
+        }
 
         // tiles
         let n = self.sys.net.clone();
@@ -772,7 +814,18 @@ impl App {
         dc.hit(R::new(tx - 10.0, vy, tr_w + 20.0, 36.0), Hit::QVol);
         let pct = format!("{}", (level * 100.0).round() as i32);
         dc.cv.text(&pct, R::new(lw - pad - 38.0, vy, 38.0, 36.0), &Font::new(fam, 12.5, 500), ink, Align::Right);
-        dc.cv.text(&dev, R::new(tx, vy + 38.0, lw - pad - tx, 16.0), &f_small, dim, Align::Left);
+        // the output in use: click for the list of outputs
+        let dr = R::new(tx - 6.0, vy + 36.0, lw - pad - tx + 6.0, 22.0);
+        if dc.hov(&Hit::QDevices) {
+            dc.cv.fill_rr(dr, rad.min(6.0), hov);
+        }
+        dc.cv.text(&dev, R::new(dr.x + 6.0, dr.y, dr.w - 26.0, dr.h), &f_small, if dc.hov(&Hit::QDevices) { ink } else { dim }, Align::Left);
+        let (cx, cy2) = (dr.right() - 10.0, dr.y + dr.h / 2.0);
+        dc.cv.line(cx - 2.0, cy2 - 3.5, cx + 1.5, cy2, dim, 1.4);
+        dc.cv.line(cx + 1.5, cy2, cx - 2.0, cy2 + 3.5, dim, 1.4);
+        if self.vol.is_some() {
+            dc.hit(dr, Hit::QDevices);
+        }
 
         // footer: the connection, and sound settings
         let fy = lh - 44.0;

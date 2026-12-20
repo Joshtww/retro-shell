@@ -14,8 +14,9 @@ use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInforma
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ};
+use windows::core::{GUID, PCWSTR};
+use windows::Win32::Media::Audio::{eCommunications, eConsole, eMultimedia, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 /// Posted to the controller when a fresh network/radio reading is stored.
@@ -139,6 +140,10 @@ pub fn diagnose() -> String {
     }
     out += &format!("net: {:?}\n", read_net());
     out += &format!("volume: {:?}\n", volume());
+    let (outs, cur) = outputs();
+    for o in outs {
+        out += &format!("output{} {}\n", if Some(&o.id) == cur.as_ref() { " *" } else { "" }, o.name);
+    }
     out
 }
 
@@ -225,5 +230,106 @@ pub fn set_mute(m: bool) {
         unsafe {
             let _ = v.SetMute(m, std::ptr::null());
         }
+    }
+}
+
+// --- output device ---------------------------------------------------------
+
+/// A sound output: its endpoint id and name.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Output {
+    pub id: String,
+    pub name: String,
+}
+
+fn dev_id(d: &IMMDevice) -> Option<String> {
+    unsafe {
+        let p = d.GetId().ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+}
+
+fn dev_name(d: &IMMDevice) -> String {
+    unsafe {
+        d.OpenPropertyStore(STGM_READ)
+            .and_then(|ps| ps.GetValue(&PKEY_Device_FriendlyName))
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    }
+}
+
+/// The active sound outputs, and the id of the default one.
+pub fn outputs() -> (Vec<Output>, Option<String>) {
+    let mut v = Vec::new();
+    let mut cur = None;
+    unsafe {
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return (v, None);
+        };
+        if let Ok(c) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            for i in 0..c.GetCount().unwrap_or(0) {
+                if let Ok(d) = c.Item(i) {
+                    if let Some(id) = dev_id(&d) {
+                        v.push(Output { id, name: dev_name(&d) });
+                    }
+                }
+            }
+        }
+        if let Ok(d) = en.GetDefaultAudioEndpoint(eRender, eConsole) {
+            cur = dev_id(&d);
+        }
+    }
+    v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    (v, cur)
+}
+
+/// The interface Windows' own sound settings use to pick the default device
+/// (not in the SDK; its layout has been stable since Windows 7).
+mod policy {
+    #![allow(non_snake_case, dead_code)]
+    use windows::core::{HRESULT, PCWSTR};
+    use windows::Win32::Media::Audio::ERole;
+
+    #[windows::core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+    pub unsafe trait IPolicyConfig: windows::core::IUnknown {
+        fn GetMixFormat(&self, id: PCWSTR, f: *mut *mut core::ffi::c_void) -> HRESULT;
+        fn GetDeviceFormat(&self, id: PCWSTR, def: i32, f: *mut *mut core::ffi::c_void) -> HRESULT;
+        fn ResetDeviceFormat(&self, id: PCWSTR) -> HRESULT;
+        fn SetDeviceFormat(&self, id: PCWSTR, f: *mut core::ffi::c_void, m: *mut core::ffi::c_void) -> HRESULT;
+        fn GetProcessingPeriod(&self, id: PCWSTR, def: i32, d: *mut i64, m: *mut i64) -> HRESULT;
+        fn SetProcessingPeriod(&self, id: PCWSTR, p: *mut i64) -> HRESULT;
+        fn GetShareMode(&self, id: PCWSTR, m: *mut core::ffi::c_void) -> HRESULT;
+        fn SetShareMode(&self, id: PCWSTR, m: *mut core::ffi::c_void) -> HRESULT;
+        fn GetPropertyValue(&self, id: PCWSTR, k: *const core::ffi::c_void, v: *mut core::ffi::c_void) -> HRESULT;
+        fn SetPropertyValue(&self, id: PCWSTR, k: *const core::ffi::c_void, v: *mut core::ffi::c_void) -> HRESULT;
+        fn SetDefaultEndpoint(&self, id: PCWSTR, role: ERole) -> HRESULT;
+        fn SetEndpointVisibility(&self, id: PCWSTR, visible: i32) -> HRESULT;
+    }
+
+    /// (the interface's methods are private to this module)
+    pub fn set_default(pc: &IPolicyConfig, id: PCWSTR, role: ERole) -> HRESULT {
+        unsafe { pc.SetDefaultEndpoint(id, role) }
+    }
+}
+use policy::IPolicyConfig;
+
+const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+/// Make `id` the default sound output (for all three roles, as Windows does).
+pub fn set_output(id: &str) -> bool {
+    let w = windows::core::HSTRING::from(id);
+    unsafe {
+        let Ok(pc) = CoCreateInstance::<_, IPolicyConfig>(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL) else {
+            crate::safety::log("audio: PolicyConfig not available");
+            return false;
+        };
+        let mut ok = true;
+        for role in [eConsole, eMultimedia, eCommunications] {
+            ok &= policy::set_default(&pc, PCWSTR(w.as_ptr()), role).is_ok();
+        }
+        crate::safety::log(&format!("audio: output -> {id}: {ok}"));
+        ok
     }
 }
