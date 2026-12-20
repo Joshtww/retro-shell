@@ -90,6 +90,12 @@ pub fn activate(h: isize) {
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd).as_bool() {
+                // A window of a program running as administrator ignores ShowWindow
+                // from us; the switch Windows' own taskbar uses still restores it.
+                SwitchToThisWindow(hwnd, true);
+                return;
+            }
         }
         if !SetForegroundWindow(hwnd).as_bool() {
             let inputs = [
