@@ -1094,8 +1094,27 @@ impl App {
         dc.cv.text(&clock, R::new(tr.x + 42.0 + iw, 0.0, tw + 4.0, lh), &cf, hex(cs.fg), Align::Left);
         dc.hit(cr, Hit::Clock);
 
+        // quick launch: the taskbar pins (up to a third of the free room)
+        let mut x0 = 124.0;
+        let ql = self.dock_pins(((tr.x - 6.0 - x0) / 3.0).max(0.0), 24.0);
+        if !ql.is_empty() {
+            for &pn in &ql {
+                let r = R::new(x0, (lh - 24.0) / 2.0, 24.0, 24.0);
+                if dc.hov(&Hit::BarPin(pn)) {
+                    dc.cv.fill_rr(r, 3.0, hexa(cs.fg, 0.2));
+                    dc.cv.stroke_rr(r, 3.0, hexa(cs.fg, 0.35), 1.0);
+                }
+                self.draw_prog_icon(dc, pn, R::new(r.x + 4.0, r.y + 4.0, 16.0, 16.0));
+                dc.hit(r, Hit::BarPin(pn));
+                x0 += 24.0;
+            }
+            x0 += 4.0;
+            dc.cv.line(x0 + 0.5, 6.0, x0 + 0.5, lh - 6.0, hexa(0x000000, 0.25), 1.0);
+            dc.cv.line(x0 + 1.5, 6.0, x0 + 1.5, lh - 6.0, hexa(0xffffff, 0.3), 1.0);
+            x0 += 6.0;
+        }
+
         // task buttons
-        let x0 = 124.0;
         let avail = tr.x - 6.0 - x0;
         let n = tasks.len();
         let gap = 4.0;
@@ -1139,9 +1158,10 @@ impl App {
         }
     }
 
-    /// Pins shown in docks (first 4 pinned programs).
-    fn dock_pins(&self) -> Vec<usize> {
-        self.pins.iter().take(4).copied().collect()
+    /// The taskbar pins that fit in `room` px at `step` px each.
+    fn dock_pins(&self, room: f32, step: f32) -> Vec<usize> {
+        let k = ((room / step).floor().max(0.0) as usize).min(self.bar_pins.len());
+        self.bar_pins[..k].to_vec()
     }
 
     /// The bottom dock of Calm, Mist and Aurora (their palettes differ).
@@ -1159,16 +1179,17 @@ impl App {
         let irad = if t == ThemeKind::Mist { 16.0 } else { 12.0 };
         // Aurora's tray and clock live in its top bar
         let tray_here = t != ThemeKind::Aurora;
-        let pins = self.dock_pins();
         let n_run = tasks.len();
         let item = 46.0;
         let gap = 6.0;
+        let max_w = (lw - 2.0 * if tray_here { 220.0 } else { 40.0 }).max(200.0);
         let mut w = 10.0 + item + gap + 9.0 + gap;
+        // pins take what is left after one task slot
+        let pins = self.dock_pins(max_w - w - 10.0 - (9.0 + gap) - (item + gap), item + gap);
         w += pins.len() as f32 * (item + gap);
         if n_run > 0 && !pins.is_empty() {
             w += 9.0 + gap;
         }
-        let max_w = (lw - 2.0 * if tray_here { 220.0 } else { 40.0 }).max(200.0);
         let (shown, more) = fit(n_run, max_w - (w - gap + 10.0) - gap, item + gap, item + gap);
         self.task_shown.borrow_mut().insert(dc.mon, shown);
         w += (shown + more.is_some() as usize) as f32 * (item + gap);
@@ -1221,11 +1242,11 @@ impl App {
         x += 9.0 + gap;
         for &pn in &pins {
             let r = R::new(x, iy, item, item);
-            if dc.hov(&Hit::Pin(pn)) {
+            if dc.hov(&Hit::BarPin(pn)) {
                 dc.cv.fill_rr(r, irad, hov);
             }
             self.draw_prog_icon(dc, pn, R::new(r.x + 10.0, r.y + 8.0, 26.0, 26.0));
-            dc.hit(r, Hit::Pin(pn));
+            dc.hit(r, Hit::BarPin(pn));
             x += item + gap;
         }
         if n_run > 0 && !pins.is_empty() {
@@ -1354,9 +1375,9 @@ impl App {
         let item = 40.0;
         let gap = 4.0;
         let search_w = 180.0;
-        let pins = self.dock_pins();
-        let fixed = item + gap + search_w + gap + pins.len() as f32 * (item + gap);
         let room = (tray_x - 16.0 - 16.0).max(item * 3.0);
+        let pins = self.dock_pins(room - (item + gap + search_w + gap) - (item + gap), item + gap);
+        let fixed = item + gap + search_w + gap + pins.len() as f32 * (item + gap);
         let (shown, more) = fit(tasks.len(), room - fixed, item + gap, item + gap);
         self.task_shown.borrow_mut().insert(dc.mon, shown);
         let total = fixed + (shown + more.is_some() as usize) as f32 * (item + gap) - gap;
@@ -1387,11 +1408,11 @@ impl App {
 
         for &pn in &pins {
             let r = R::new(x, iy, item, item);
-            if dc.hov(&Hit::Pin(pn)) {
+            if dc.hov(&Hit::BarPin(pn)) {
                 dc.cv.fill_rr(r, 6.0, hov);
             }
             self.draw_prog_icon(dc, pn, R::new(r.x + 9.0, r.y + 8.0, 22.0, 22.0));
-            dc.hit(r, Hit::Pin(pn));
+            dc.hit(r, Hit::BarPin(pn));
             x += item + gap;
         }
         for tk in tasks.iter().take(shown) {
@@ -1506,10 +1527,10 @@ impl App {
         let tasks = self.tasks_on(dc.mon);
         let (_lw, lh) = dc.logical();
         let accent = self.accent();
-        let pins = self.dock_pins();
         let n_run = tasks.len();
         let item = 48.0;
         let gap = 6.0;
+        let pins = self.dock_pins((lh - 24.0) - (10.0 + item + gap + 9.0 + gap) - 10.0 - (9.0 + gap) - (item + gap), item + gap);
         let mut hgt = 10.0 + item + gap + 9.0 + gap + pins.len() as f32 * (item + gap);
         if n_run > 0 && !pins.is_empty() {
             hgt += 9.0 + gap;
@@ -1539,11 +1560,11 @@ impl App {
         dc.cv.clip(R::new(0.0, dock.y, 96.0, dock.h - 8.0));
         for &p in &pins {
             let r = R::new(ix, y, item, item);
-            if dc.hov(&Hit::Pin(p)) {
+            if dc.hov(&Hit::BarPin(p)) {
                 dc.cv.fill_rr(r, 16.0, hexa(0xffffff, 0.07));
             }
             self.draw_prog_icon(dc, p, R::new(r.x + 12.0, r.y + 12.0, 24.0, 24.0));
-            dc.hit(r, Hit::Pin(p));
+            dc.hit(r, Hit::BarPin(p));
             y += item + gap;
         }
         if n_run > 0 && !pins.is_empty() {
@@ -1643,11 +1664,26 @@ impl App {
         let lx = 6.0;
         let lwid = colw - 8.0;
         let top = sb.bottom() + 6.0;
-        if !self.list_mode() {
-            // pinned
+        if !self.show_list() {
+            // pinned (scrolls with the wheel when there are more than fit)
+            let sep_y = foot_y - 40.0;
+            let per = (((sep_y - 4.0 - top) / 34.0).floor() as usize).max(1);
+            self.pin_view.set((per, 1));
+            let grid = crate::app::PinGrid { x: lx, y: top, cw: lwid, ch: 34.0, gap: 0.0, cols: 1, rows: per };
+            self.pin_grid.set(grid);
+            let off = self.pin_first();
             let mut y = top;
-            for &p in self.pins.iter().take(8) {
-                let r = R::new(lx, y, lwid, 34.0);
+            if self.pins.len() > per {
+                let track = per as f32 * 34.0;
+                let th = (track * per as f32 / self.pins.len() as f32).max(16.0);
+                let ty = top + (track - th) * off as f32 / (self.pins.len() - per) as f32;
+                dc.cv.fill_rr(R::new(lx + lwid - 3.0, ty, 3.0, th), 1.5, hexa(0x000000, 0.25));
+            }
+            if self.pins.is_empty() && !self.programs.is_empty() {
+                dc.cv.text("Drag apps here to pin them", R::new(lx + 8.0, top, lwid, 30.0), &f12, hex(0x555555), Align::Left);
+            }
+            for &p in self.pins.iter().skip(off).take(per) {
+                let r = R::new(lx, y, lwid - 4.0, 34.0);
                 let h = Hit::Pin(p);
                 let hov = dc.hov(&h);
                 if hov {
@@ -1662,7 +1698,7 @@ impl App {
             if self.programs.is_empty() {
                 dc.cv.text("Loading programs…", R::new(lx + 8.0, top, lwid, 30.0), &f12, hex(0x555555), Align::Left);
             }
-            let sep_y = foot_y - 40.0;
+            self.draw_pin_drag(dc, &grid, off, hex(cs.sel), hex(0xffffff));
             dc.cv.fill(R::new(lx + 6.0, sep_y, lwid - 12.0, 1.0), hex(0xd6d3c4));
             let ar = R::new(lx, sep_y + 4.0, lwid, 32.0);
             let hov = dc.hov(&Hit::AllPrograms);
@@ -1837,7 +1873,7 @@ impl App {
         let foot_y = lh - pad - foot_h;
         let mut y = sb.bottom() + if dusk { 16.0 } else { 18.0 };
 
-        if self.list_mode() {
+        if self.show_list() {
             let row_h = 38.0;
             let bottom = foot_y - 14.0;
             let rows = ((bottom - y) / row_h).floor() as usize;
@@ -1863,13 +1899,26 @@ impl App {
                 dc.cv.text("PINNED", R::new(pad, y, 200.0, 16.0), &label, fg2, Align::Left);
                 y += 22.0;
             }
-            let cols = 4.0;
+            // Daylight and Midnight show three rows of six, the others two of four;
+            // more pins go on further pages (the dots, or the mouse wheel)
+            let eleven = matches!(t, ThemeKind::Daylight | ThemeKind::Midnight);
+            let (ncols, nrows) = if eleven { (6usize, 3usize) } else { (4, 2) };
+            let per = ncols * nrows;
+            self.pin_view.set((per, ncols));
+            let cols = ncols as f32;
             let gap = if dusk { 6.0 } else { 8.0 };
             let cw = (inner - gap * (cols - 1.0)) / cols;
             let ch = if dusk { 92.0 } else { 88.0 };
+            let grid = crate::app::PinGrid { x: pad, y, cw, ch, gap, cols: ncols, rows: nrows };
+            self.pin_grid.set(grid);
+            let off = self.pin_first();
             let soft = p.tiles;
-            for (i, &p) in self.pins.iter().take(8).enumerate() {
-                let (c, r) = (i % 4, i / 4);
+            if self.pins.is_empty() && !self.programs.is_empty() {
+                dc.cv.text("Drag apps here to pin them", R::new(pad, y, inner, 30.0), &f13, fg2, Align::Left);
+            }
+            for (i, &p) in self.pins.iter().skip(off).take(per).enumerate() {
+                let (c, r) = (i % ncols, i / ncols);
+                let i = off + i;
                 let cell = R::new(pad + c as f32 * (cw + gap), y + r as f32 * (ch + gap), cw, ch);
                 let h = Hit::Pin(p);
                 if dc.hov(&h) {
@@ -1893,7 +1942,20 @@ impl App {
             if self.programs.is_empty() {
                 dc.cv.text("Loading apps…", R::new(pad, y, inner, 30.0), &f13, fg2, Align::Left);
             }
-            y += 2.0 * ch + gap + if dusk { 16.0 } else { 18.0 };
+            let pages = self.pins.len().div_ceil(per);
+            if pages > 1 {
+                let dy = y + nrows as f32 * (ch + gap) + 2.0;
+                let x0 = pad + inner / 2.0 - pages as f32 * 8.0;
+                for k in 0..pages {
+                    let r = R::new(x0 + k as f32 * 16.0, dy, 16.0, 14.0);
+                    let on = k == off / per;
+                    let c = if on { accent } else if dc.hov(&Hit::PinPage(k)) { fg2 } else { fg2.with_a(0.4) };
+                    dc.cv.fill_circle(r.x + 8.0, r.y + 7.0, if on { 3.5 } else { 3.0 }, c);
+                    dc.hit(r, Hit::PinPage(k));
+                }
+            }
+            self.draw_pin_drag(dc, &grid, off, accent, bg);
+            y += nrows as f32 * ch + (nrows as f32 - 1.0) * gap + if dusk { 16.0 } else { 18.0 };
             if dusk {
                 dc.cv.fill(R::new(pad, y - 4.0, inner, 1.0), hexa(0xffffff, 0.08));
                 y += 8.0;
@@ -1951,6 +2013,18 @@ impl App {
             }
             dc.hit(r, h);
         }
+    }
+
+    /// While an app is dragged in Start: where it would go, and the app under the cursor.
+    fn draw_pin_drag(&self, dc: &mut Dc, grid: &crate::app::PinGrid, _off: usize, mark: C, chip: C) {
+        let Some(d) = self.pin_drag.as_ref().filter(|d| d.active) else { return };
+        if let Some((x, y, w, h)) = grid.mark(d.at) {
+            dc.cv.fill_rr(R::new(x, y, w, h), 1.5, mark);
+        }
+        let r = R::new(d.at.0 - 20.0, d.at.1 - 20.0, 40.0, 40.0);
+        dc.cv.fill_rr(r, 10.0, chip.with_a(0.92));
+        dc.cv.stroke_rr(r, 10.0, mark.with_a(0.6), 1.0);
+        self.draw_prog_icon(dc, d.prog, R::new(r.x + 6.0, r.y + 6.0, 28.0, 28.0));
     }
 
     // =====================================================================

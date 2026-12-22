@@ -106,6 +106,19 @@ fn main() {
             println!("{}", if ok { "signature OK" } else { "signature BAD" });
             std::process::exit(if ok { 0 } else { 1 });
         }
+        Some("--taskbar-pins") => {
+            // diagnostics: what the taskbar pins are seeded from
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            }
+            let mut progs = programs::scan();
+            let t = programs::windows_taskbar_pins(&progs);
+            for i in programs::resolve(&mut progs, &t) {
+                let p = &progs[i];
+                println!("{}{}  ->  {}", p.name, if p.extra { " (extra)" } else { "" }, p.target);
+            }
+            return;
+        }
         Some("--sys-status") => {
             // diagnostics: what Quick Settings reads
             println!("{}", sysctl::diagnose());

@@ -69,6 +69,9 @@ pub struct Settings {
     pub desk_pos: std::collections::HashMap<String, (u32, u32)>,
     /// Pinned apps (program targets) in order; None = the built-in default set.
     pub pins: Option<Vec<String>>,
+    /// Apps pinned to the taskbar / dock; None = those pinned to the Windows taskbar.
+    #[serde(default)]
+    pub bar_pins: Option<Vec<String>>,
     /// Tray icons hidden behind the arrow at the tray's left end.
     pub tray_collapsed: bool,
     pub desk_sort: DeskSort,
@@ -106,6 +109,7 @@ impl Default for Settings {
             recent: Vec::new(),
             desk_pos: Default::default(),
             pins: None,
+            bar_pins: None,
             tray_collapsed: false,
             desk_sort: DeskSort::Name,
             desk_icons_hidden: false,

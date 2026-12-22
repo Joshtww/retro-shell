@@ -13,6 +13,9 @@ pub struct Program {
     pub lname: String,
     /// File path, or "shell:AppsFolder\\<AUMID>".
     pub target: String,
+    /// Added only to be pinned (a taskbar shortcut that is not in the Start
+    /// Menu): never listed in All apps or search.
+    pub extra: bool,
 }
 
 pub fn known_folder(id: &GUID) -> Option<PathBuf> {
@@ -44,7 +47,7 @@ fn walk(dir: &Path, out: &mut Vec<Program>, depth: u32) {
         if name.is_empty() || lname.contains("uninstall") || lname == "desktop" {
             continue;
         }
-        out.push(Program { name, lname, target: p.to_string_lossy().into_owned() });
+        out.push(Program { name, lname, target: p.to_string_lossy().into_owned(), extra: false });
     }
 }
 
@@ -73,7 +76,7 @@ unsafe fn apps_folder(out: &mut Vec<Program>) -> Result<()> {
             if lname.contains("uninstall") || id.starts_with("http") {
                 continue;
             }
-            out.push(Program { name, lname, target: format!("shell:AppsFolder\\{id}") });
+            out.push(Program { name, lname, target: format!("shell:AppsFolder\\{id}"), extra: false });
         }
     }
     Ok(())
@@ -102,18 +105,140 @@ pub fn scan() -> Vec<Program> {
     v
 }
 
-/// Most apps Start holds (what the launchers have room for).
-pub const MAX_PINS: usize = 8;
-
-/// The user's pins (targets, in order) as program indices; missing apps are skipped.
-pub fn resolve_pins(progs: &[Program], saved: &Option<Vec<String>>) -> Vec<usize> {
+/// The user's Start pins (targets, in order) as program indices.
+pub fn resolve_pins(progs: &mut Vec<Program>, saved: &Option<Vec<String>>) -> Vec<usize> {
     match saved {
-        Some(targets) => targets
-            .iter()
-            .filter_map(|t| progs.iter().position(|p| p.target.eq_ignore_ascii_case(t)))
-            .take(MAX_PINS)
-            .collect(),
+        Some(targets) => resolve(progs, targets),
         None => default_pins(progs),
+    }
+}
+
+/// Targets as program indices, in order. A shortcut or program file that is not in
+/// the list is added to it (as an extra); targets that no longer exist are skipped.
+pub fn resolve(progs: &mut Vec<Program>, targets: &[String]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for t in targets {
+        let i = match progs.iter().position(|p| p.target.eq_ignore_ascii_case(t)) {
+            Some(i) => i,
+            None if !t.starts_with("shell:") && Path::new(t).exists() => {
+                let name = Path::new(t).file_stem().and_then(|s| s.to_str()).unwrap_or(t).to_string();
+                progs.push(Program { lname: name.to_lowercase(), name, target: t.clone(), extra: true });
+                progs.len() - 1
+            }
+            None => continue,
+        };
+        if !out.contains(&i) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// The apps pinned to the Windows taskbar, in its order, as targets: the Start
+/// Menu entry of the same name where there is one, else the pinned shortcut.
+pub fn windows_taskbar_pins(progs: &[Program]) -> Vec<String> {
+    let Some(appdata) = known_folder(&FOLDERID_RoamingAppData) else { return vec![] };
+    let pinned = appdata.join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned");
+    // the order lives in a binary list of item ids; each pin's name appears in it
+    let blob = taskband_favorites();
+    let wide = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(|c| c.to_le_bytes()).collect() };
+    let find = |hay: &[u8], needle: &[u8]| -> Option<usize> {
+        if needle.is_empty() || hay.len() < needle.len() {
+            return None;
+        }
+        hay.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle))
+    };
+    let pos_of = |name: &str| -> Option<usize> {
+        let a = find(&blob, name.as_bytes());
+        let w = find(&blob, &wide(name));
+        match (a, w) {
+            (Some(a), Some(w)) => Some(a.min(w)),
+            (a, w) => a.or(w),
+        }
+    };
+    let mut found: Vec<(usize, String)> = Vec::new();
+    // shortcuts: the TaskBar folder, and the ones Windows made for some apps
+    let mut lnks = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(pinned.join("TaskBar")) {
+        lnks.extend(rd.flatten().map(|e| (e.path(), true)));
+    }
+    if let Ok(rd) = std::fs::read_dir(pinned.join("ImplicitAppShortcuts")) {
+        for d in rd.flatten() {
+            if let Ok(rd2) = std::fs::read_dir(d.path()) {
+                lnks.extend(rd2.flatten().map(|e| (e.path(), false)));
+            }
+        }
+    }
+    for (path, in_taskbar) in lnks {
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            continue;
+        }
+        let Some(file) = path.file_name().and_then(|s| s.to_str()) else { continue };
+        let pos = match pos_of(file) {
+            Some(p) => p,
+            // a shortcut in TaskBar is pinned even if its name was not found
+            None if in_taskbar => usize::MAX - 1,
+            None => continue,
+        };
+        let stem = file.trim_end_matches(".lnk").trim_end_matches(".LNK").to_lowercase();
+        let target = progs
+            .iter()
+            .find(|p| !p.extra && p.lname == stem)
+            .map(|p| p.target.clone())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        found.push((pos, target));
+    }
+    // Store apps: their app id, or their package (name ... publisher hash)
+    let mut families_done = std::collections::HashSet::new();
+    for p in progs.iter().filter(|p| !p.extra) {
+        let Some(aumid) = p.target.strip_prefix("shell:AppsFolder\\") else { continue };
+        let Some((family, _app)) = aumid.split_once('!') else { continue };
+        let Some((name, hash)) = family.rsplit_once('_') else { continue };
+        let mut pos = pos_of(aumid);
+        if pos.is_none() && !families_done.contains(family) {
+            let pre = wide(&format!("{name}_"));
+            let hw = wide(hash);
+            let mut from = 0;
+            while let Some(i) = find(&blob[from..], &pre) {
+                let at = from + i;
+                let end = (at + pre.len() + 160).min(blob.len());
+                if find(&blob[at..end], &hw).is_some() {
+                    pos = Some(at);
+                    break;
+                }
+                from = at + 1;
+            }
+        }
+        if let Some(pos) = pos {
+            families_done.insert(family.to_string());
+            found.push((pos, p.target.clone()));
+        }
+    }
+    found.sort_by_key(|f| f.0);
+    let mut out: Vec<String> = Vec::new();
+    for (_, t) in found {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(&t)) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn taskband_favorites() -> Vec<u8> {
+    use windows::Win32::System::Registry::*;
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband");
+    let val = w!("Favorites");
+    unsafe {
+        let mut len = 0u32;
+        if RegGetValueW(HKEY_CURRENT_USER, key, val, RRF_RT_REG_BINARY, None, None, Some(&mut len)).is_err() || len == 0 {
+            return vec![];
+        }
+        let mut buf = vec![0u8; len as usize];
+        if RegGetValueW(HKEY_CURRENT_USER, key, val, RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)).is_err() {
+            return vec![];
+        }
+        buf.truncate(len as usize);
+        buf
     }
 }
 
@@ -156,11 +281,12 @@ pub fn default_pins(progs: &[Program]) -> Vec<usize> {
 pub fn search(progs: &[Program], q: &str) -> Vec<usize> {
     let q = q.trim().to_lowercase();
     if q.is_empty() {
-        return (0..progs.len()).collect();
+        return (0..progs.len()).filter(|&i| !progs[i].extra).collect();
     }
     let mut scored: Vec<(u32, usize)> = progs
         .iter()
         .enumerate()
+        .filter(|(_, p)| !p.extra)
         .filter_map(|(i, p)| {
             if p.lname.starts_with(&q) {
                 Some((0, i))

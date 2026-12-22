@@ -132,7 +132,12 @@ pub enum Kind {
 pub enum Hit {
     Start,
     Task(isize),
+    /// A program pinned to Start.
     Pin(usize),
+    /// A program pinned to the taskbar or dock.
+    BarPin(usize),
+    /// A page of Start's pinned apps (the dots under them).
+    PinPage(usize),
     SettingsBtn,
     DeskIcon(usize),
     Background,
@@ -222,6 +227,70 @@ impl DeskGrid {
 }
 
 /// A desktop icon being pressed / dragged.
+/// Where Start's pinned apps are drawn (for dropping a dragged app among them).
+#[derive(Clone, Copy, Default)]
+pub struct PinGrid {
+    pub x: f32,
+    pub y: f32,
+    pub cw: f32,
+    pub ch: f32,
+    pub gap: f32,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl PinGrid {
+    /// The pin index a drop at `at` (logical px) inserts before, given the first
+    /// pin shown and how many there are; None outside the grid.
+    pub fn slot(&self, at: (f32, f32), off: usize, n: usize) -> Option<usize> {
+        let (row, col) = self.cell(at)?;
+        let k = if self.cols == 1 { row + col } else { row * self.cols + col };
+        Some((off + k).min(n))
+    }
+
+    /// The row and the gap (0..=cols; a list: 0 above the row, 1 below) a point is at.
+    fn cell(&self, at: (f32, f32)) -> Option<(usize, usize)> {
+        if self.cols == 0 || self.rows == 0 {
+            return None;
+        }
+        let w = self.cols as f32 * (self.cw + self.gap);
+        let h = self.rows as f32 * (self.ch + self.gap);
+        if at.0 < self.x - 10.0 || at.0 > self.x + w + 10.0 || at.1 < self.y - 10.0 || at.1 > self.y + h + 10.0 {
+            return None;
+        }
+        let row = (((at.1 - self.y) / (self.ch + self.gap)).floor().max(0.0) as usize).min(self.rows - 1);
+        let col = if self.cols == 1 {
+            (at.1 - self.y - row as f32 * (self.ch + self.gap) > self.ch / 2.0) as usize
+        } else {
+            (((at.0 - self.x) / (self.cw + self.gap)).round().max(0.0) as usize).min(self.cols)
+        };
+        Some((row, col))
+    }
+
+    /// Where to draw the insertion mark for a drop at `at`.
+    pub fn mark(&self, at: (f32, f32)) -> Option<(f32, f32, f32, f32)> {
+        let (row, col) = self.cell(at)?;
+        if self.cols == 1 {
+            let y = self.y + (row + col) as f32 * (self.ch + self.gap);
+            Some((self.x + 4.0, y - 1.5, self.cw - 8.0, 3.0))
+        } else {
+            let x = self.x + col as f32 * (self.cw + self.gap) - self.gap / 2.0;
+            Some((x - 1.5, self.y + row as f32 * (self.ch + self.gap) + 6.0, 3.0, self.ch - 12.0))
+        }
+    }
+}
+
+/// An app being dragged in Start: onto the pinned apps to pin or move it, or onto
+/// the taskbar to pin it there.
+pub struct PinDrag {
+    pub prog: usize,
+    /// Its place among the pins, when a pin is dragged.
+    pub from: Option<usize>,
+    pub start: (i32, i32),
+    pub at: (f32, f32),
+    pub active: bool,
+}
+
 pub struct Drag {
     pub idx: usize,
     /// Where the button went down (client px).
@@ -291,7 +360,8 @@ pub enum Cmd {
     TrayOverflow(i32, i32),
     /// Pin menu of program .0 at screen x/y, owned by window .3 (the launcher
     /// must own it, or it would lose activation and close).
-    PinMenu(usize, i32, i32, HWND),
+    /// Program, screen point, owner, opened on the taskbar.
+    PinMenu(usize, i32, i32, HWND, bool),
     /// Desktop background menu (Explorer's New/Paste... plus ours) at screen x/y.
     DeskBgMenu(i32, i32),
     /// Open the rename box on desktop item .0.
@@ -361,6 +431,16 @@ pub struct App {
     pub rereg_tries: u32,
     pub programs: Vec<Program>,
     pub pins: Vec<usize>,
+    /// Apps pinned to the taskbar / dock (program indices).
+    pub bar_pins: Vec<usize>,
+    /// What the Windows taskbar has pinned (the taskbar's default set).
+    pub win_bar_pins: Vec<String>,
+    /// First pinned app Start shows (its pins scroll by pages or rows).
+    pub pin_off: usize,
+    /// How many pins Start shows at once, and how many make a row.
+    pub pin_view: Cell<(usize, usize)>,
+    pub pin_grid: Cell<PinGrid>,
+    pub pin_drag: Option<PinDrag>,
     pub desk_items: Vec<DesktopItem>,
     pub desk_sel: Option<usize>,
     pub desk_grid: Cell<DeskGrid>,
@@ -399,7 +479,8 @@ thread_local! {
 }
 
 pub static PANIC_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static PROGRAMS: Mutex<Option<Vec<Program>>> = Mutex::new(None);
+/// Scanned programs, and the apps pinned to the Windows taskbar.
+static PROGRAMS: Mutex<Option<(Vec<Program>, Vec<String>)>> = Mutex::new(None);
 
 fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
     APP.with(|a| match a.try_borrow_mut() {
@@ -704,6 +785,12 @@ pub fn run() -> i32 {
         rereg_tries: 0,
         programs: vec![],
         pins: vec![],
+        bar_pins: vec![],
+        win_bar_pins: vec![],
+        pin_off: 0,
+        pin_view: Cell::new((8, 4)),
+        pin_grid: Cell::new(PinGrid::default()),
+        pin_drag: None,
         desk_items: programs::desktop_items(desk_sort),
         desk_sel: None,
         desk_grid: Cell::new(DeskGrid::default()),
@@ -741,8 +828,9 @@ pub fn run() -> i32 {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
             let p = programs::scan();
-            safety::log(&format!("programs scanned: {}", p.len()));
-            *PROGRAMS.lock().unwrap() = Some(p);
+            let win = programs::windows_taskbar_pins(&p);
+            safety::log(&format!("programs scanned: {}, {} pinned to the Windows taskbar", p.len(), win.len()));
+            *PROGRAMS.lock().unwrap() = Some((p, win));
             unsafe {
                 let _ = PostMessageW(Some(hw(ctrl_i)), WM_PROGRAMS, WPARAM(0), LPARAM(0));
             }
@@ -944,7 +1032,7 @@ fn run_cmd(c: Cmd) {
         Cmd::TrayTip(None) => hide_tip(),
         Cmd::TrayOverflow(x, y) => tray_overflow(x, y),
         Cmd::TaskOverflow(m, x, y) => task_overflow(m, x, y),
-        Cmd::PinMenu(p, x, y, owner) => pin_menu(p, x, y, owner),
+        Cmd::PinMenu(p, x, y, owner, bar) => pin_menu(p, x, y, owner, bar),
         Cmd::ChooseAvatar => choose_avatar(),
         Cmd::AvatarMenu(x, y, owner) => {
             let custom = with_app(|a| a.settings.avatar.is_some()).unwrap_or(false);
@@ -1723,30 +1811,38 @@ fn choose_start_logo() {
     }
 }
 
-/// Open / pin / unpin / reorder one program.
-fn pin_menu(p: usize, x: i32, y: i32, owner: HWND) {
-    let Some((pos, n, list)) = with_app(|a| (a.pins.iter().position(|&q| q == p), a.pins.len(), a.settings.theme == ThemeKind::Classic))
-    else {
+/// Open / pin / unpin / reorder one program (Start and the taskbar keep their own pins).
+fn pin_menu(p: usize, x: i32, y: i32, owner: HWND, bar: bool) {
+    let Some((start_pos, bar_pos, n_start, n_bar, list)) = with_app(|a| {
+        (
+            a.pins.iter().position(|&q| q == p),
+            a.bar_pins.iter().position(|&q| q == p),
+            a.pins.len(),
+            a.bar_pins.len(),
+            a.settings.theme == ThemeKind::Classic,
+        )
+    }) else {
         return;
     };
-    // Classic lists pins top to bottom; Calm and Dusk lay them out in a grid
-    let (earlier, later) = if list { ("Move up", "Move down") } else { ("Move left", "Move right") };
+    // Classic's Start lists pins top to bottom; elsewhere they go left to right
+    let (earlier, later) = if list && !bar { ("Move up", "Move down") } else { ("Move left", "Move right") };
     let mut items: Vec<(u32, &str)> = vec![(1, "Open"), (0, "")];
-    match pos {
-        Some(i) => {
-            items.push((2, "Unpin from Start"));
-            if i > 0 {
-                items.push((3, earlier));
-            }
-            if i + 1 < n {
-                items.push((4, later));
-            }
+    items.push(if start_pos.is_some() { (2, "Unpin from Start") } else { (5, "Pin to Start") });
+    items.push(if bar_pos.is_some() { (8, "Unpin from taskbar") } else { (9, "Pin to taskbar") });
+    let (pos, n) = if bar { (bar_pos, n_bar) } else { (start_pos, n_start) };
+    if let Some(i) = pos {
+        if i > 0 || i + 1 < n {
+            items.push((0, ""));
         }
-        None if n < programs::MAX_PINS => items.push((5, "Pin to Start")),
-        None => items.push((6, "Start is full: unpin an app first")),
+        if i > 0 {
+            items.push((3, earlier));
+        }
+        if i + 1 < n {
+            items.push((4, later));
+        }
     }
     items.push((0, ""));
-    items.push((7, "Reset pinned apps"));
+    items.push(if bar { (10, "Reset taskbar pins") } else { (7, "Reset Start pins") });
     let r = popup_on(owner, &items, x, y);
     if r == 1 {
         let cmds = with_app(|a| a.launch_prog(p)).unwrap_or_default();
@@ -1755,27 +1851,32 @@ fn pin_menu(p: usize, x: i32, y: i32, owner: HWND) {
         }
         return;
     }
-    if !(2..=7).contains(&r) || r == 6 {
-        return;
-    }
     with_app(|a| {
+        let list = if bar { &mut a.bar_pins } else { &mut a.pins };
         match (r, pos) {
-            (2, Some(i)) => {
-                a.pins.remove(i);
-            }
-            (3, Some(i)) => a.pins.swap(i, i - 1),
-            (4, Some(i)) => a.pins.swap(i, i + 1),
-            (5, None) => a.pins.push(p),
+            (3, Some(i)) => list.swap(i, i - 1),
+            (4, Some(i)) => list.swap(i, i + 1),
+            (2, _) => a.pins.retain(|&q| q != p),
+            (5, _) => a.pins.push(p),
+            (8, _) => a.bar_pins.retain(|&q| q != p),
+            (9, _) => a.bar_pins.push(p),
             (7, _) => {
                 a.settings.pins = None;
                 a.pins = programs::default_pins(&a.programs);
-                a.settings.save();
+                a.pin_off = 0;
+                a.save_pins(false);
+                return;
+            }
+            (10, _) => {
+                a.settings.bar_pins = None;
+                let win = a.win_bar_pins.clone();
+                a.bar_pins = programs::resolve(&mut a.programs, &win);
+                a.save_pins(false);
                 return;
             }
             _ => return,
         }
-        a.settings.pins = Some(a.pins.iter().filter_map(|&i| a.programs.get(i).map(|q| q.target.clone())).collect());
-        a.settings.save();
+        a.save_pins(true);
     });
     redraw_all();
 }
@@ -2076,6 +2177,94 @@ impl App {
             ThemeKind::Daylight => crate::gfx::hex(DAYLIGHT_ACCENTS[self.settings.accent_daylight % 4]),
             ThemeKind::Midnight => crate::gfx::hex(MIDNIGHT_ACCENTS[self.settings.accent_midnight % 4]),
         }
+    }
+
+    /// Drop an app dragged in Start: among the pinned apps (pin it there, or move
+    /// it), or on a taskbar (pin it there, before the pin it was dropped on).
+    fn drop_pin(&mut self, _launcher: HWND, d: PinDrag) {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let root = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
+        if matches!(self.kind(key(root)), Some(Kind::Bar(_))) {
+            unsafe {
+                let _ = ScreenToClient(root, &mut pt);
+            }
+            let target = self.hit_bar_target(root, pt);
+            if target == Some(d.prog) {
+                return;
+            }
+            self.bar_pins.retain(|&q| q != d.prog);
+            let at = target.and_then(|q| self.bar_pins.iter().position(|&b| b == q)).unwrap_or(self.bar_pins.len());
+            self.bar_pins.insert(at, d.prog);
+            safety::log("pins: an app was dropped on the taskbar");
+            self.save_pins(true);
+            return;
+        }
+        let g = self.pin_grid.get();
+        let Some(slot) = g.slot(d.at, self.pin_first(), self.pins.len()) else { return };
+        let mut slot = slot;
+        if let Some(from) = d.from {
+            if slot == from || slot == from + 1 {
+                return;
+            }
+            self.pins.remove(from);
+            if slot > from {
+                slot -= 1;
+            }
+        } else if let Some(old) = self.pins.iter().position(|&q| q == d.prog) {
+            self.pins.remove(old);
+            if slot > old {
+                slot -= 1;
+            }
+        }
+        self.pins.insert(slot.min(self.pins.len()), d.prog);
+        self.save_pins(true);
+        // dragged from search or All apps: show where it landed
+        if self.list_mode() {
+            self.query.clear();
+            self.all_programs = false;
+            self.update_results();
+        }
+    }
+
+    fn hit_bar_target(&self, bar: HWND, pt: POINT) -> Option<usize> {
+        match self.hit_at(key(bar), pt.x, pt.y) {
+            Some(Hit::BarPin(q)) => Some(q),
+            _ => None,
+        }
+    }
+
+    /// Save both pin lists (`mine`: as the user's own; else only what was reset).
+    pub fn save_pins(&mut self, mine: bool) {
+        let targets = |v: &[usize], progs: &[Program]| -> Vec<String> { v.iter().filter_map(|&i| progs.get(i).map(|q| q.target.clone())).collect() };
+        if mine {
+            self.settings.pins = Some(targets(&self.pins, &self.programs));
+            self.settings.bar_pins = Some(targets(&self.bar_pins, &self.programs));
+        }
+        let (per, _) = self.pin_view.get();
+        if self.pin_off >= self.pins.len() {
+            self.pin_off = self.pins.len().saturating_sub(1) / per.max(1) * per.max(1);
+        }
+        self.settings.save();
+    }
+
+    /// The first pinned app Start shows (Classic scrolls by rows, others by pages).
+    pub fn pin_first(&self) -> usize {
+        let (per, _) = self.pin_view.get();
+        let per = per.max(1);
+        let n = self.pins.len();
+        if self.settings.theme == ThemeKind::Classic {
+            self.pin_off.min(n.saturating_sub(per))
+        } else {
+            self.pin_off.min(n.saturating_sub(1) / per * per) / per * per
+        }
+    }
+
+    /// Show Start's pinned apps (not the list) while an app is dragged in it.
+    pub fn show_list(&self) -> bool {
+        self.list_mode() && !self.pin_drag.as_ref().is_some_and(|d| d.active)
     }
 
     pub fn update_results(&mut self) {
@@ -2547,7 +2736,11 @@ impl App {
                 }
             }
             Hit::TaskMore(m) => cmds.push(Cmd::TaskOverflow(m, sx, sy)),
-            Hit::Pin(i) | Hit::Prog(i) => cmds.extend(self.launch_prog(i)),
+            Hit::Pin(i) | Hit::Prog(i) | Hit::BarPin(i) => cmds.extend(self.launch_prog(i)),
+            Hit::PinPage(k) => {
+                self.pin_off = k * self.pin_view.get().0.max(1);
+                cmds.push(Cmd::RedrawAll);
+            }
             Hit::Recent(i) => {
                 if let Some(r) = self.settings.recent.get(i) {
                     cmds.push(Cmd::Launch(r.target.clone(), r.name.clone()));
@@ -2938,8 +3131,10 @@ impl App {
                 (Some(LRESULT(0)), vec![])
             }
             WM_PROGRAMS => {
-                if let Some(p) = PROGRAMS.lock().unwrap().take() {
-                    self.pins = programs::resolve_pins(&p, &self.settings.pins);
+                if let Some((mut p, win)) = PROGRAMS.lock().unwrap().take() {
+                    self.pins = programs::resolve_pins(&mut p, &self.settings.pins);
+                    self.bar_pins = programs::resolve(&mut p, self.settings.bar_pins.as_ref().unwrap_or(&win));
+                    self.win_bar_pins = win;
                     self.programs = p;
                     self.update_results();
                 }
@@ -3013,6 +3208,47 @@ impl App {
                 self.vol_drag = false;
                 (Some(LRESULT(0)), vec![])
             }
+            WM_MOUSEMOVE if self.pin_drag.is_some() && kind == Kind::Launcher => {
+                let sc = self.surfs.get(&h).map(|s| self.mon_scale(s.mon)).unwrap_or(1.0);
+                if let Some(d) = self.pin_drag.as_mut() {
+                    d.at = (x as f32 / sc, y as f32 / sc);
+                    if !d.active && ((x - d.start.0).abs() > 6 || (y - d.start.1).abs() > 6) {
+                        d.active = true;
+                    }
+                }
+                let active = self.pin_drag.as_ref().is_some_and(|d| d.active);
+                if active {
+                    self.set_hover(h, None, false);
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                (Some(LRESULT(0)), vec![])
+            }
+            WM_LBUTTONUP if self.pin_drag.is_some() && kind == Kind::Launcher => {
+                let d = self.pin_drag.take();
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                let Some(d) = d else { return (Some(LRESULT(0)), vec![]) };
+                if !d.active {
+                    // a plain click
+                    let cmds = match self.hit_at(h, x, y) {
+                        Some(hit) => self.click(hwnd, hit, false, x, y),
+                        None => vec![],
+                    };
+                    return (Some(LRESULT(0)), cmds);
+                }
+                self.drop_pin(hwnd, d);
+                (Some(LRESULT(0)), vec![Cmd::RedrawAll])
+            }
+            WM_CAPTURECHANGED if self.pin_drag.is_some() => {
+                self.pin_drag = None;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                (Some(LRESULT(0)), vec![])
+            }
             WM_MOUSEMOVE if self.drag.is_some() && kind == Kind::Desktop => {
                 let sc = self.surfs.get(&h).map(|s| self.mon_scale(s.mon)).unwrap_or(1.0);
                 if let Some(d) = self.drag.as_mut() {
@@ -3084,6 +3320,15 @@ impl App {
                         let (sx, sy) = Self::screen_pt(hwnd, x, y);
                         vec![Cmd::HideLauncher, Cmd::TrayEvent(id, tray::Ev::LDown, sx, sy)]
                     }
+                    Some(Hit::Pin(p)) | Some(Hit::Prog(p)) if kind == Kind::Launcher => {
+                        let sc = self.surfs.get(&h).map(|s| self.mon_scale(s.mon)).unwrap_or(1.0);
+                        let from = if matches!(hit, Some(Hit::Pin(_))) { self.pins.iter().position(|&q| q == p) } else { None };
+                        self.pin_drag = Some(PinDrag { prog: p, from, start: (x, y), at: (x as f32 / sc, y as f32 / sc), active: false });
+                        unsafe {
+                            SetCapture(hwnd);
+                        }
+                        vec![]
+                    }
                     Some(Hit::DeskIcon(i)) => {
                         self.desk_sel = Some(i);
                         let sc = self.surfs.get(&h).map(|s| self.mon_scale(s.mon)).unwrap_or(1.0);
@@ -3150,8 +3395,9 @@ impl App {
                     return (Some(LRESULT(0)), vec![Cmd::HideLauncher, Cmd::RedrawAll, Cmd::DeskMenu(*i, sx, sy)]);
                 }
                 if kind == Kind::Launcher || matches!(kind, Kind::Bar(_)) {
+                    let bar = matches!(hit, Hit::BarPin(_));
                     let prog = match &hit {
-                        Hit::Pin(i) | Hit::Prog(i) => Some(*i),
+                        Hit::Pin(i) | Hit::Prog(i) | Hit::BarPin(i) => Some(*i),
                         Hit::Recent(i) => self.settings.recent.get(*i).and_then(|r| {
                             self.programs.iter().position(|p| p.target.eq_ignore_ascii_case(&r.target))
                         }),
@@ -3161,7 +3407,7 @@ impl App {
                         let (sx, sy) = Self::screen_pt(hwnd, x, y);
                         // from a bar: the controller owns the menu (bars never activate)
                         let owner = if kind == Kind::Launcher { hwnd } else { self.ctrl };
-                        return (Some(LRESULT(0)), vec![Cmd::PinMenu(p, sx, sy, owner)]);
+                        return (Some(LRESULT(0)), vec![Cmd::PinMenu(p, sx, sy, owner, bar)]);
                     }
                 }
                 if kind == Kind::Launcher && hit == Hit::Avatar {
@@ -3172,6 +3418,16 @@ impl App {
                     return (Some(LRESULT(0)), vec![]);
                 }
                 (Some(LRESULT(0)), self.click(hwnd, hit, true, x, y))
+            }
+            WM_MOUSEWHEEL if kind == Kind::Launcher && !self.show_list() => {
+                // a page of pinned apps (Classic: a few rows)
+                let down = hiword(wp.0 as isize) < 0;
+                let (per, row) = self.pin_view.get();
+                let step = if self.settings.theme == ThemeKind::Classic { row.max(1) * 3 } else { per.max(1) };
+                let n = self.pins.len();
+                let max = if self.settings.theme == ThemeKind::Classic { n.saturating_sub(per) } else { n.saturating_sub(1) / per.max(1) * per.max(1) };
+                self.pin_off = if down { (self.pin_off + step).min(max) } else { self.pin_off.saturating_sub(step) };
+                (Some(LRESULT(0)), vec![Cmd::RedrawAll])
             }
             WM_MOUSEWHEEL if kind == Kind::Launcher => {
                 let delta = hiword(wp.0 as isize);
