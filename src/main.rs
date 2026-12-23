@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod appid;
 mod calendar;
 mod deskwatch;
 mod draw;
@@ -116,6 +117,26 @@ fn main() {
             for i in programs::resolve(&mut progs, &t) {
                 let p = &progs[i];
                 println!("{}{}  ->  {}", p.name, if p.extra { " (extra)" } else { "" }, p.target);
+            }
+            return;
+        }
+        Some("--taskbar-match") => {
+            // diagnostics: which taskbar pin each open window is shown on
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            }
+            let mut progs = programs::scan();
+            let t = programs::windows_taskbar_pins(&progs);
+            let pins: Vec<_> = programs::resolve(&mut progs, &t).into_iter().map(|i| appid::program(&progs[i].target, &progs[i].name)).collect();
+            for p in &pins {
+                println!("pin {p:?}");
+            }
+            let mut v = Vec::new();
+            tasks::refresh(&mut v);
+            for t in v {
+                let w = appid::window(HWND(t.hwnd as *mut _), &t.title);
+                let m = appid::best(&w, pins.iter().enumerate()).map_or("-", |i| pins[i].name.as_str());
+                println!("[{m}] {w:?}");
             }
             return;
         }

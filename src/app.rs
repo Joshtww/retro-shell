@@ -24,6 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::appid;
 use crate::gfx::{Canvas, R};
 use crate::icons::{self, Icon};
 use crate::monitors::{self, Mon};
@@ -362,6 +363,8 @@ pub enum Cmd {
     /// must own it, or it would lose activation and close).
     /// Program, screen point, owner, opened on the taskbar.
     PinMenu(usize, i32, i32, HWND, bool),
+    /// Choose one of a pinned app's open windows.
+    PickWindow(Vec<isize>, i32, i32),
     /// Desktop background menu (Explorer's New/Paste... plus ours) at screen x/y.
     DeskBgMenu(i32, i32),
     /// Open the rename box on desktop item .0.
@@ -465,7 +468,10 @@ pub struct App {
     /// How far the tray icons are slid out: 0 = hidden, 1 = shown (animated).
     pub tray_open: Cell<f32>,
     /// How many of a monitor's tasks its bar shows (rest go to the overflow menu).
-    pub task_shown: RefCell<HashMap<usize, usize>>,
+    pub task_rest: RefCell<HashMap<usize, Vec<isize>>>,
+    /// Whose window each task is, and what each pin starts (by target).
+    win_ids: HashMap<isize, appid::WinId>,
+    pin_ids: RefCell<HashMap<String, Rc<appid::ProgId>>>,
     pub user: String,
     /// Windows account picture, looked up once at start.
     pub account_pic: Option<String>,
@@ -810,7 +816,9 @@ pub fn run() -> i32 {
         minute: st.wMinute,
         tray_shown: Cell::new(0),
         tray_open: Cell::new(if tray_collapsed { 0.0 } else { 1.0 }),
-        task_shown: RefCell::new(HashMap::new()),
+        task_rest: RefCell::new(HashMap::new()),
+        win_ids: HashMap::new(),
+        pin_ids: RefCell::new(HashMap::new()),
         user: std::env::var("USERNAME").unwrap_or_else(|_| "User".into()),
         account_pic: programs::account_picture(),
         upd: UpdState::Idle,
@@ -1033,6 +1041,7 @@ fn run_cmd(c: Cmd) {
         Cmd::TrayOverflow(x, y) => tray_overflow(x, y),
         Cmd::TaskOverflow(m, x, y) => task_overflow(m, x, y),
         Cmd::PinMenu(p, x, y, owner, bar) => pin_menu(p, x, y, owner, bar),
+        Cmd::PickWindow(w, x, y) => pick_window(&w, x, y),
         Cmd::ChooseAvatar => choose_avatar(),
         Cmd::AvatarMenu(x, y, owner) => {
             let custom = with_app(|a| a.settings.avatar.is_some()).unwrap_or(false);
@@ -1690,8 +1699,25 @@ fn popup_on(owner: HWND, items: &[(u32, &str)], x: i32, y: i32) -> u32 {
 
 fn task_menu(h: isize, x: i32, y: i32) {
     let min = tasks::is_minimized(h);
-    let items = [(1, if min { "Restore" } else { "Minimize" }), (0, ""), (2, "Close window")];
+    // Classic shows an open pinned app only as this button
+    let pin = with_app(|a| a.bar_pins.iter().copied().find(|&p| a.pin_windows(None, p).contains(&h))).flatten();
+    let mut items = vec![(1, if min { "Restore" } else { "Minimize" }), (0, "")];
+    if pin.is_some() {
+        items.extend([(3, "Open another"), (4, "Unpin from taskbar"), (0, "")]);
+    }
+    items.push((2, "Close window"));
     match popup(&items, x, y) {
+        3 => {
+            let cmds = pin.and_then(|p| with_app(|a| a.launch_prog(p))).unwrap_or_default();
+            cmds.into_iter().for_each(run_cmd);
+        }
+        4 => {
+            with_app(|a| {
+                a.bar_pins.retain(|&q| Some(q) != pin);
+                a.save_pins(true);
+            });
+            redraw_all();
+        }
         1 => {
             if min {
                 tasks::activate(h)
@@ -1813,20 +1839,21 @@ fn choose_start_logo() {
 
 /// Open / pin / unpin / reorder one program (Start and the taskbar keep their own pins).
 fn pin_menu(p: usize, x: i32, y: i32, owner: HWND, bar: bool) {
-    let Some((start_pos, bar_pos, n_start, n_bar, list)) = with_app(|a| {
+    let Some((start_pos, bar_pos, n_start, n_bar, list, wins)) = with_app(|a| {
         (
             a.pins.iter().position(|&q| q == p),
             a.bar_pins.iter().position(|&q| q == p),
             a.pins.len(),
             a.bar_pins.len(),
             a.settings.theme == ThemeKind::Classic,
+            if bar { a.pin_windows(None, p) } else { vec![] },
         )
     }) else {
         return;
     };
     // Classic's Start lists pins top to bottom; elsewhere they go left to right
     let (earlier, later) = if list && !bar { ("Move up", "Move down") } else { ("Move left", "Move right") };
-    let mut items: Vec<(u32, &str)> = vec![(1, "Open"), (0, "")];
+    let mut items: Vec<(u32, &str)> = vec![(1, if wins.is_empty() { "Open" } else { "Open another" }), (0, "")];
     items.push(if start_pos.is_some() { (2, "Unpin from Start") } else { (5, "Pin to Start") });
     items.push(if bar_pos.is_some() { (8, "Unpin from taskbar") } else { (9, "Pin to taskbar") });
     let (pos, n) = if bar { (bar_pos, n_bar) } else { (start_pos, n_start) };
@@ -1843,12 +1870,21 @@ fn pin_menu(p: usize, x: i32, y: i32, owner: HWND, bar: bool) {
     }
     items.push((0, ""));
     items.push(if bar { (10, "Reset taskbar pins") } else { (7, "Reset Start pins") });
+    let close_all = format!("Close all {} windows", wins.len());
+    if !wins.is_empty() {
+        items.push((0, ""));
+        items.push((11, if wins.len() == 1 { "Close window" } else { &close_all }));
+    }
     let r = popup_on(owner, &items, x, y);
     if r == 1 {
         let cmds = with_app(|a| a.launch_prog(p)).unwrap_or_default();
         for c in cmds {
             run_cmd(c);
         }
+        return;
+    }
+    if r == 11 {
+        wins.iter().for_each(|&h| tasks::close(h));
         return;
     }
     with_app(|a| {
@@ -1883,12 +1919,16 @@ fn pin_menu(p: usize, x: i32, y: i32, owner: HWND, bar: bool) {
 
 /// Windows that did not fit in a bar, as a menu; choosing one activates it.
 fn task_overflow(mon: usize, x: i32, y: i32) {
-    let Some(rest) = with_app(|a| {
-        let skip = a.task_shown.borrow().get(&mon).copied().unwrap_or(0);
-        a.tasks_on(mon).into_iter().skip(skip).map(|t| (t.hwnd, t.title.clone())).collect::<Vec<_>>()
-    }) else {
-        return;
-    };
+    let rest = with_app(|a| a.task_rest.borrow().get(&mon).cloned()).flatten().unwrap_or_default();
+    pick_window(&rest, x, y);
+}
+
+/// A menu of open windows; choosing one brings it to the front.
+fn pick_window(wins: &[isize], x: i32, y: i32) {
+    let rest: Vec<(isize, String)> = with_app(|a| {
+        a.tasks.iter().filter(|t| wins.contains(&t.hwnd)).map(|t| (t.hwnd, t.title.clone())).collect()
+    })
+    .unwrap_or_default();
     if rest.is_empty() {
         return;
     }
@@ -1904,7 +1944,8 @@ fn task_overflow(mon: usize, x: i32, y: i32) {
     let r = popup(&items, x, y);
     if r >= 1 {
         if let Some((h, _)) = rest.get(r as usize - 1) {
-            run_cmd(Cmd::TaskClick(*h));
+            tasks::activate(*h);
+            with_app(|a| a.refresh_tasks());
         }
     }
 }
@@ -2286,6 +2327,7 @@ impl App {
         if changed {
             safety::log(&format!("tasks: {}", self.tasks.iter().map(|t| t.title.chars().take(12).collect::<String>()).collect::<Vec<_>>().join(" | ")));
         }
+        self.identify_tasks();
         let fg = tasks::foreground();
         let mut fg_changed = false;
         if self.tasks.iter().any(|t| t.hwnd == fg) && fg != self.last_fg {
@@ -2421,6 +2463,40 @@ impl App {
     /// UI scale on monitor `m` (Classic: fixed unless overridden; else its DPI).
     pub fn mon_scale(&self, m: usize) -> f32 {
         self.settings.effective_scale(self.mons.get(m).map_or(self.dpi, |x| x.dpi))
+    }
+
+    /// Note whose window each task is (again when its title changes: some apps set
+    /// their id, or fill their frame, only after the window appears).
+    fn identify_tasks(&mut self) {
+        let old = std::mem::take(&mut self.win_ids);
+        for t in &self.tasks {
+            let id = match old.get(&t.hwnd) {
+                Some(w) if w.title == t.title.to_lowercase() && !(w.exe.is_empty() && w.aumid.is_empty()) => w.clone(),
+                _ => appid::window(hw(t.hwnd), &t.title),
+            };
+            self.win_ids.insert(t.hwnd, id);
+        }
+    }
+
+    /// The open windows of taskbar pin `p` (on monitor `mon`, or on all).
+    pub fn pin_windows(&self, mon: Option<usize>, p: usize) -> Vec<isize> {
+        let ids: Vec<(usize, Rc<appid::ProgId>)> = self
+            .bar_pins
+            .iter()
+            .filter_map(|&i| {
+                let pr = self.programs.get(i)?;
+                let mut c = self.pin_ids.borrow_mut();
+                Some((i, c.entry(pr.target.clone()).or_insert_with(|| Rc::new(appid::program(&pr.target, &pr.name))).clone()))
+            })
+            .collect();
+        let list: Vec<&Task> = match mon {
+            Some(m) => self.tasks_on(m),
+            None => self.tasks.iter().collect(),
+        };
+        list.into_iter()
+            .map(|t| t.hwnd)
+            .filter(|h| self.win_ids.get(h).and_then(|w| appid::best(w, ids.iter().map(|(i, d)| (*i, &**d)))) == Some(p))
+            .collect()
     }
 
     /// Windows whose taskbar button belongs on monitor `m`.
@@ -2736,6 +2812,23 @@ impl App {
                 }
             }
             Hit::TaskMore(m) => cmds.push(Cmd::TaskOverflow(m, sx, sy)),
+            // a pinned app that is open: its window (Shift: another one, as in Windows)
+            Hit::BarPin(i) if unsafe { GetKeyState(VK_SHIFT.0 as i32) } >= 0 => {
+                let mon = self.surfs.get(&key(hwnd)).map_or(0, |s| s.mon);
+                let mut wins = self.pin_windows(Some(mon), i);
+                if wins.is_empty() {
+                    wins = self.pin_windows(None, i); // open on another monitor
+                }
+                match wins[..] {
+                    [] => cmds.extend(self.launch_prog(i)),
+                    [h] => cmds.push(Cmd::TaskClick(h)),
+                    _ => {
+                        // the menu goes above the icon, not over its neighbours
+                        let at = self.hit_screen_rect(key(hwnd), &hit).map_or((sx, sy), |(r, _)| (r.left, r.top - 8));
+                        cmds.push(Cmd::PickWindow(wins, at.0, at.1));
+                    }
+                }
+            }
             Hit::Pin(i) | Hit::Prog(i) | Hit::BarPin(i) => cmds.extend(self.launch_prog(i)),
             Hit::PinPage(k) => {
                 self.pin_off = k * self.pin_view.get().0.max(1);
@@ -3136,6 +3229,7 @@ impl App {
                     self.bar_pins = programs::resolve(&mut p, self.settings.bar_pins.as_ref().unwrap_or(&win));
                     self.win_bar_pins = win;
                     self.programs = p;
+                    self.pin_ids.borrow_mut().clear();
                     self.update_results();
                 }
                 (Some(LRESULT(0)), vec![Cmd::RedrawAll])

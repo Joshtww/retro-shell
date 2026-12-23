@@ -340,7 +340,7 @@ pub fn process_path(hwnd: HWND) -> Option<String> {
 }
 
 /// Store/UWP windows: the AppUserModelID gives the real app icon.
-unsafe fn window_aumid(hwnd: HWND) -> Option<String> {
+pub unsafe fn window_aumid(hwnd: HWND) -> Option<String> {
     use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
     let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;

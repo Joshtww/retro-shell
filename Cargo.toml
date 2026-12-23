@@ -42,6 +42,7 @@ features = [
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_EnhancedStorage",
+  "Win32_Storage_Packaging_Appx",
   "Win32_System_Shutdown",
   "Win32_System_Power",
   "Win32_Networking_WinHttp",

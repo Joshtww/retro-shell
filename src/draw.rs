@@ -296,6 +296,27 @@ pub(crate) fn icon_px(sz: IconSize) -> f32 {
     }
 }
 
+/// One icon of a bar: a pinned app with its open windows, or one window.
+struct BarItem {
+    hit: Hit,
+    prog: Option<usize>,
+    wins: Vec<isize>,
+}
+
+struct BarItems {
+    items: Vec<BarItem>,
+    /// Where the windows without a pin start, if a divider goes there.
+    split: Option<usize>,
+    /// Some windows did not fit (a "more" button comes last).
+    more: bool,
+    width: f32,
+}
+
+/// How many of `n` pins fit in `room` px at `step` px each.
+fn fit_pins(n: usize, room: f32, step: f32) -> usize {
+    ((room / step).floor().max(0.0) as usize).min(n)
+}
+
 impl App {
     fn icon_for(&self, src: &str, dc: &Dc, logical: f32) -> Option<std::rc::Rc<icons::Icon>> {
         let want = dc.px(logical);
@@ -1096,9 +1117,11 @@ impl App {
 
         // quick launch: the taskbar pins (up to a third of the free room)
         let mut x0 = 124.0;
-        let ql = self.dock_pins(((tr.x - 6.0 - x0) / 3.0).max(0.0), 24.0);
+        // (an open app has its button instead, with its title)
+        let shut: Vec<usize> = self.bar_pins.iter().copied().filter(|&p| self.pin_windows(Some(dc.mon), p).is_empty()).collect();
+        let ql = &shut[..fit_pins(shut.len(), (tr.x - 6.0 - x0) / 3.0, 24.0)];
         if !ql.is_empty() {
-            for &pn in &ql {
+            for &pn in ql {
                 let r = R::new(x0, (lh - 24.0) / 2.0, 24.0, 24.0);
                 if dc.hov(&Hit::BarPin(pn)) {
                     dc.cv.fill_rr(r, 3.0, hexa(cs.fg, 0.2));
@@ -1119,7 +1142,7 @@ impl App {
         let n = tasks.len();
         let gap = 4.0;
         let (k, more) = fit(n, avail, CLASSIC_MIN_BTN + gap, 24.0 + gap);
-        self.task_shown.borrow_mut().insert(dc.mon, k);
+        self.task_rest.borrow_mut().insert(dc.mon, tasks.iter().skip(k).map(|t| t.hwnd).collect());
         if let Some(mx) = more {
             let r = R::new(x0 + mx, (lh - 30.0) / 2.0, 24.0, 30.0);
             let (a, b) = if dc.hov(&Hit::TaskMore(dc.mon)) { cs.btn_hov } else { cs.btn };
@@ -1158,17 +1181,43 @@ impl App {
         }
     }
 
-    /// The taskbar pins that fit in `room` px at `step` px each.
-    fn dock_pins(&self, room: f32, step: f32) -> Vec<usize> {
-        let k = ((room / step).floor().max(0.0) as usize).min(self.bar_pins.len());
-        self.bar_pins[..k].to_vec()
+    /// The bar's apps on monitor `mon`, for `room` px at `step` px each: the pins
+    /// that fit (each with its open windows), then the windows with no pin there.
+    /// `sep` is the width of a divider between the two.
+    fn bar_items(&self, mon: usize, room: f32, step: f32, sep: f32) -> BarItems {
+        // pins leave one slot for the other windows
+        let pins = &self.bar_pins[..fit_pins(self.bar_pins.len(), room - sep - step, step)];
+        let mut items: Vec<BarItem> = pins
+            .iter()
+            .map(|&p| BarItem { hit: Hit::BarPin(p), prog: Some(p), wins: self.pin_windows(Some(mon), p) })
+            .collect();
+        let n_pins = items.len();
+        let rest: Vec<isize> = self
+            .tasks_on(mon)
+            .iter()
+            .map(|t| t.hwnd)
+            .filter(|&h| !items.iter().any(|i| i.wins.contains(&h)))
+            .collect();
+        let split = n_pins > 0 && !rest.is_empty();
+        let left = room - n_pins as f32 * step - if split { sep } else { 0.0 };
+        let (shown, more) = fit(rest.len(), left, step, step);
+        items.extend(rest[..shown].iter().map(|&h| BarItem { hit: Hit::Task(h), prog: None, wins: vec![h] }));
+        self.task_rest.borrow_mut().insert(mon, rest[shown..].to_vec());
+        let width = (items.len() + more.is_some() as usize) as f32 * step + if split { sep } else { 0.0 };
+        BarItems { items, split: split.then_some(n_pins), more: more.is_some(), width }
+    }
+
+    fn draw_bar_icon(&self, dc: &mut Dc, it: &BarItem, r: R) {
+        match it.prog {
+            Some(p) => self.draw_prog_icon(dc, p, r),
+            None => self.draw_task_icon(dc, it.wins[0], r),
+        }
     }
 
     /// The bottom dock of Calm, Mist and Aurora (their palettes differ).
     fn draw_calm_dock(&self, dc: &mut Dc) {
         let t = self.settings.theme;
         let p = pal(t);
-        let tasks = self.tasks_on(dc.mon);
         let (lw, lh) = dc.logical();
         let fam = font_family(t);
         let accent = self.accent();
@@ -1179,20 +1228,12 @@ impl App {
         let irad = if t == ThemeKind::Mist { 16.0 } else { 12.0 };
         // Aurora's tray and clock live in its top bar
         let tray_here = t != ThemeKind::Aurora;
-        let n_run = tasks.len();
         let item = 46.0;
         let gap = 6.0;
         let max_w = (lw - 2.0 * if tray_here { 220.0 } else { 40.0 }).max(200.0);
         let mut w = 10.0 + item + gap + 9.0 + gap;
-        // pins take what is left after one task slot
-        let pins = self.dock_pins(max_w - w - 10.0 - (9.0 + gap) - (item + gap), item + gap);
-        w += pins.len() as f32 * (item + gap);
-        if n_run > 0 && !pins.is_empty() {
-            w += 9.0 + gap;
-        }
-        let (shown, more) = fit(n_run, max_w - (w - gap + 10.0) - gap, item + gap, item + gap);
-        self.task_shown.borrow_mut().insert(dc.mon, shown);
-        w += (shown + more.is_some() as usize) as f32 * (item + gap);
+        let bar = self.bar_items(dc.mon, max_w - (w - gap + 10.0), item + gap, 9.0 + gap);
+        w += bar.width;
         w = w - gap + 10.0;
         let w = w.min(max_w);
         let dock = R::new((lw - w) / 2.0, lh - 20.0 - 64.0, w, 64.0);
@@ -1240,38 +1281,39 @@ impl App {
         x += item + gap;
         dc.cv.fill(R::new(x + 4.0, dock.y + 18.0, 1.0, 28.0), hexa(wash, 0.12));
         x += 9.0 + gap;
-        for &pn in &pins {
-            let r = R::new(x, iy, item, item);
-            if dc.hov(&Hit::BarPin(pn)) {
-                dc.cv.fill_rr(r, irad, hov);
+        for (i, it) in bar.items.iter().enumerate() {
+            if bar.split == Some(i) {
+                dc.cv.fill(R::new(x + 4.0, dock.y + 18.0, 1.0, 28.0), hexa(wash, 0.12));
+                x += 9.0 + gap;
             }
-            self.draw_prog_icon(dc, pn, R::new(r.x + 10.0, r.y + 8.0, 26.0, 26.0));
-            dc.hit(r, Hit::BarPin(pn));
-            x += item + gap;
-        }
-        if n_run > 0 && !pins.is_empty() {
-            dc.cv.fill(R::new(x + 4.0, dock.y + 18.0, 1.0, 28.0), hexa(wash, 0.12));
-            x += 9.0 + gap;
-        }
-        for tk in tasks.iter().take(shown) {
             let r = R::new(x, iy, item, item);
-            let active = self.is_fg(tk.hwnd);
+            let active = it.wins.iter().any(|&h| self.is_fg(h));
             if active {
                 let c = if t == ThemeKind::Mist { hexa(0xffffff, 0.92) } else { hex(p.sel) };
                 dc.cv.fill_rr(r, irad, c);
-            } else if dc.hov(&Hit::Task(tk.hwnd)) {
+            } else if dc.hov(&it.hit) {
                 dc.cv.fill_rr(r, irad, hov);
             }
-            self.draw_task_icon(dc, tk.hwnd, R::new(r.x + 10.0, r.y + 7.0, 26.0, 26.0));
+            self.draw_bar_icon(dc, it, R::new(r.x + 10.0, r.y + if it.wins.is_empty() { 8.0 } else { 7.0 }, 26.0, 26.0));
+            // open: a dot (two for several windows)
+            let mid = r.x + item / 2.0;
+            let many = it.wins.len() > 1;
             if active && t == ThemeKind::Mist {
-                dc.cv.fill_rr(R::new(r.x + item / 2.0 - 7.0, r.y + item - 6.0, 14.0, 3.0), 1.5, accent);
-            } else {
-                dc.cv.fill_circle(r.x + item / 2.0, r.y + item - 5.0, 2.0, accent);
+                let cx = if many { mid - 3.0 } else { mid };
+                dc.cv.fill_rr(R::new(cx - 7.0, r.y + item - 6.0, 14.0, 3.0), 1.5, accent);
+                if many {
+                    dc.cv.fill_circle(mid + 8.0, r.y + item - 4.5, 1.8, accent);
+                }
+            } else if many {
+                dc.cv.fill_circle(mid - 3.5, r.y + item - 5.0, 2.0, accent);
+                dc.cv.fill_circle(mid + 3.5, r.y + item - 5.0, 2.0, accent);
+            } else if !it.wins.is_empty() {
+                dc.cv.fill_circle(mid, r.y + item - 5.0, 2.0, accent);
             }
-            dc.hit(r, Hit::Task(tk.hwnd));
+            dc.hit(r, it.hit.clone());
             x += item + gap;
         }
-        if more.is_some() {
+        if bar.more {
             let r = R::new(x, iy, item, item);
             if dc.hov(&Hit::TaskMore(dc.mon)) {
                 dc.cv.fill_rr(r, irad, hov);
@@ -1332,7 +1374,6 @@ impl App {
     fn draw_eleven_bar(&self, dc: &mut Dc) {
         let t = self.settings.theme;
         let p = pal(t);
-        let tasks = self.tasks_on(dc.mon);
         let (lw, lh) = dc.logical();
         let fam = font_family(t);
         let accent = self.accent();
@@ -1376,11 +1417,9 @@ impl App {
         let gap = 4.0;
         let search_w = 180.0;
         let room = (tray_x - 16.0 - 16.0).max(item * 3.0);
-        let pins = self.dock_pins(room - (item + gap + search_w + gap) - (item + gap), item + gap);
-        let fixed = item + gap + search_w + gap + pins.len() as f32 * (item + gap);
-        let (shown, more) = fit(tasks.len(), room - fixed, item + gap, item + gap);
-        self.task_shown.borrow_mut().insert(dc.mon, shown);
-        let total = fixed + (shown + more.is_some() as usize) as f32 * (item + gap) - gap;
+        let lead = item + gap + search_w + gap;
+        let bar = self.bar_items(dc.mon, room - lead, item + gap, 0.0);
+        let total = lead + bar.width - gap;
         let mut x = ((lw - total) / 2.0).min(tray_x - 16.0 - total).max(16.0);
         let iy = (lh - item) / 2.0;
 
@@ -1406,33 +1445,32 @@ impl App {
         dc.hit(pr, Hit::Search);
         x += search_w + gap;
 
-        for &pn in &pins {
+        for it in &bar.items {
             let r = R::new(x, iy, item, item);
-            if dc.hov(&Hit::BarPin(pn)) {
-                dc.cv.fill_rr(r, 6.0, hov);
-            }
-            self.draw_prog_icon(dc, pn, R::new(r.x + 9.0, r.y + 8.0, 22.0, 22.0));
-            dc.hit(r, Hit::BarPin(pn));
-            x += item + gap;
-        }
-        for tk in tasks.iter().take(shown) {
-            let r = R::new(x, iy, item, item);
-            let active = self.is_fg(tk.hwnd);
+            let active = it.wins.iter().any(|&h| self.is_fg(h));
             if active {
                 dc.cv.fill_rr(r, 6.0, active_bg);
                 if !p.dark {
                     dc.cv.stroke_rr(r, 6.0, hexa(wash, 0.06), 1.0);
                 }
-            } else if dc.hov(&Hit::Task(tk.hwnd)) {
+            } else if dc.hov(&it.hit) {
                 dc.cv.fill_rr(r, 6.0, hov);
             }
-            self.draw_task_icon(dc, tk.hwnd, R::new(r.x + 9.0, r.y + 8.0, 22.0, 22.0));
-            let (pw, pc) = if active { (16.0, accent) } else { (6.0, hex(p.ink2)) };
-            dc.cv.fill_rr(R::new(r.x + (item - pw) / 2.0, r.bottom() - 4.0, pw, 3.0), 1.5, pc);
-            dc.hit(r, Hit::Task(tk.hwnd));
+            self.draw_bar_icon(dc, it, R::new(r.x + 9.0, r.y + 8.0, 22.0, 22.0));
+            if !it.wins.is_empty() {
+                // open: a mark below the icon, and a second one for several windows
+                let (pw, pc) = if active { (16.0, accent) } else { (6.0, hex(p.ink2)) };
+                let extra = if it.wins.len() > 1 { 3.0 + 6.0 } else { 0.0 };
+                let px = r.x + (item - pw - extra) / 2.0;
+                dc.cv.fill_rr(R::new(px, r.bottom() - 4.0, pw, 3.0), 1.5, pc);
+                if extra > 0.0 {
+                    dc.cv.fill_rr(R::new(px + pw + 3.0, r.bottom() - 4.0, 6.0, 3.0), 1.5, pc);
+                }
+            }
+            dc.hit(r, it.hit.clone());
             x += item + gap;
         }
-        if more.is_some() {
+        if bar.more {
             let r = R::new(x, iy, item, item);
             if dc.hov(&Hit::TaskMore(dc.mon)) {
                 dc.cv.fill_rr(r, 6.0, hov);
@@ -1524,20 +1562,13 @@ impl App {
     }
 
     fn draw_dusk_dock(&self, dc: &mut Dc) {
-        let tasks = self.tasks_on(dc.mon);
         let (_lw, lh) = dc.logical();
         let accent = self.accent();
-        let n_run = tasks.len();
         let item = 48.0;
         let gap = 6.0;
-        let pins = self.dock_pins((lh - 24.0) - (10.0 + item + gap + 9.0 + gap) - 10.0 - (9.0 + gap) - (item + gap), item + gap);
-        let mut hgt = 10.0 + item + gap + 9.0 + gap + pins.len() as f32 * (item + gap);
-        if n_run > 0 && !pins.is_empty() {
-            hgt += 9.0 + gap;
-        }
-        let (shown, more) = fit(n_run, (lh - 24.0) - (hgt - gap + 10.0) - gap, item + gap, item + gap);
-        self.task_shown.borrow_mut().insert(dc.mon, shown);
-        hgt += (shown + more.is_some() as usize) as f32 * (item + gap) - gap + 10.0;
+        let lead = 10.0 + item + gap + 9.0 + gap;
+        let bar = self.bar_items(dc.mon, (lh - 24.0) - (lead - gap + 10.0), item + gap, 9.0 + gap);
+        let hgt = lead + bar.width - gap + 10.0;
         let hgt = hgt.min(lh - 24.0);
         let dock = R::new(16.0, ((lh - hgt) / 2.0).max(12.0), 64.0, hgt);
         dc.cv.fill_rr(dock, 22.0, hexa(0x1e2438, 0.7));
@@ -1558,36 +1589,32 @@ impl App {
         dc.cv.fill(R::new(dock.x + 18.0, y + 4.0, 28.0, 1.0), hexa(0xffffff, 0.12));
         y += 9.0 + gap;
         dc.cv.clip(R::new(0.0, dock.y, 96.0, dock.h - 8.0));
-        for &p in &pins {
-            let r = R::new(ix, y, item, item);
-            if dc.hov(&Hit::BarPin(p)) {
-                dc.cv.fill_rr(r, 16.0, hexa(0xffffff, 0.07));
+        for (i, it) in bar.items.iter().enumerate() {
+            if bar.split == Some(i) {
+                dc.cv.fill(R::new(dock.x + 18.0, y + 4.0, 28.0, 1.0), hexa(0xffffff, 0.12));
+                y += 9.0 + gap;
             }
-            self.draw_prog_icon(dc, p, R::new(r.x + 12.0, r.y + 12.0, 24.0, 24.0));
-            dc.hit(r, Hit::BarPin(p));
-            y += item + gap;
-        }
-        if n_run > 0 && !pins.is_empty() {
-            dc.cv.fill(R::new(dock.x + 18.0, y + 4.0, 28.0, 1.0), hexa(0xffffff, 0.12));
-            y += 9.0 + gap;
-        }
-        for tk in tasks.iter().take(shown) {
             let r = R::new(ix, y, item, item);
-            let active = self.is_fg(tk.hwnd);
+            let active = it.wins.iter().any(|&h| self.is_fg(h));
             if active {
                 dc.cv.fill_rr(r, 16.0, hexa(0xffffff, 0.10));
-                dc.cv.fill_rr(R::new(r.x - 8.0, r.y + 16.0, 3.0, 16.0), 1.5, accent);
-            } else {
-                if dc.hov(&Hit::Task(tk.hwnd)) {
-                    dc.cv.fill_rr(r, 16.0, hexa(0xffffff, 0.07));
-                }
-                dc.cv.fill_rr(R::new(r.x - 8.0, r.y + 18.0, 3.0, 12.0), 1.5, hexa(0xffffff, 0.35));
+            } else if dc.hov(&it.hit) {
+                dc.cv.fill_rr(r, 16.0, hexa(0xffffff, 0.07));
             }
-            self.draw_task_icon(dc, tk.hwnd, R::new(r.x + 12.0, r.y + 12.0, 24.0, 24.0));
-            dc.hit(r, Hit::Task(tk.hwnd));
+            // open: a mark at the edge (two for several windows)
+            let c = if active { accent } else { hexa(0xffffff, 0.35) };
+            if it.wins.len() > 1 {
+                dc.cv.fill_rr(R::new(r.x - 8.0, r.y + 14.0, 3.0, 9.0), 1.5, c);
+                dc.cv.fill_rr(R::new(r.x - 8.0, r.y + 25.0, 3.0, 9.0), 1.5, c);
+            } else if !it.wins.is_empty() {
+                let h = if active { 16.0 } else { 12.0 };
+                dc.cv.fill_rr(R::new(r.x - 8.0, r.y + 24.0 - h / 2.0, 3.0, h), 1.5, c);
+            }
+            self.draw_bar_icon(dc, it, R::new(r.x + 12.0, r.y + 12.0, 24.0, 24.0));
+            dc.hit(r, it.hit.clone());
             y += item + gap;
         }
-        if more.is_some() {
+        if bar.more {
             let r = R::new(ix, y, item, item);
             if dc.hov(&Hit::TaskMore(dc.mon)) {
                 dc.cv.fill_rr(r, 16.0, hexa(0xffffff, 0.07));
