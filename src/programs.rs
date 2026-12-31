@@ -277,23 +277,51 @@ pub fn default_pins(progs: &[Program]) -> Vec<usize> {
     pins
 }
 
-/// Ranked search: prefix match on the name or a word, then substring.
+/// Names people type for an app that its own name does not contain.
+fn aliases(lname: &str) -> &'static [&'static str] {
+    match lname {
+        "command prompt" => &["cmd", "cmd.exe", "dos"],
+        "windows powershell" => &["powershell", "powershell.exe"],
+        "terminal" | "windows terminal" => &["wt", "wt.exe", "console"],
+        "registry editor" => &["regedit"],
+        "task manager" => &["taskmgr"],
+        "calculator" => &["calc"],
+        "paint" => &["mspaint"],
+        "file explorer" => &["explorer"],
+        "remote desktop connection" => &["mstsc", "rdp"],
+        "event viewer" => &["eventvwr"],
+        "resource monitor" => &["resmon"],
+        "system information" => &["msinfo32"],
+        "computer management" => &["compmgmt"],
+        n if n.starts_with("powershell 7") => &["pwsh"],
+        _ => &[],
+    }
+}
+
+/// Ranked search: other names for the app, then a prefix match on the name or a
+/// word, then a substring (also ignoring spaces: "power shell").
 pub fn search(progs: &[Program], q: &str) -> Vec<usize> {
     let q = q.trim().to_lowercase();
     if q.is_empty() {
         return (0..progs.len()).filter(|&i| !progs[i].extra).collect();
     }
+    let squash = |s: &str| s.split_whitespace().collect::<String>();
+    let qs = squash(&q);
     let mut scored: Vec<(u32, usize)> = progs
         .iter()
         .enumerate()
         .filter(|(_, p)| !p.extra)
         .filter_map(|(i, p)| {
-            if p.lname.starts_with(&q) {
+            if p.lname == q || aliases(&p.lname).iter().any(|a| *a == q || *a == qs) {
                 Some((0, i))
-            } else if p.lname.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&q)) {
+            } else if p.lname.starts_with(&q) {
                 Some((1, i))
-            } else if p.lname.contains(&q) {
+            } else if p.lname.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&q)) {
                 Some((2, i))
+            } else if q.chars().count() >= 2 && aliases(&p.lname).iter().any(|a| a.starts_with(&q)) {
+                Some((3, i))
+            } else if p.lname.contains(&q) || squash(&p.lname).contains(&qs) {
+                Some((4, i))
             } else {
                 None
             }
@@ -301,6 +329,21 @@ pub fn search(progs: &[Program], q: &str) -> Vec<usize> {
         .collect();
     scored.sort();
     scored.into_iter().map(|(_, i)| i).collect()
+}
+
+/// Start a program in the user's folder, as administrator if asked. On its own
+/// thread: the administrator prompt keeps the call waiting for an answer.
+pub fn run(target: &str, admin: bool) {
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+    let (name, file) = (target.to_string(), wide(target));
+    let home = wide(&std::env::var("USERPROFILE").unwrap_or_default());
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let verb = if admin { w!("runas") } else { w!("open") };
+        let r = ShellExecuteW(None, verb, PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR(home.as_ptr()), SW_SHOWNORMAL);
+        crate::safety::log(&format!("run {name} (admin: {admin}) -> {}", r.0 as isize > 32));
+        CoUninitialize();
+    });
 }
 
 pub fn launch(target: &str) -> bool {
@@ -499,4 +542,23 @@ fn sort_items(files: &mut [DesktopItem], sort: crate::settings::DeskSort) {
 fn is_hidden(p: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     std::fs::metadata(p).map(|m| m.file_attributes() & 0x6 != 0).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminals_are_found_by_the_names_people_type() {
+        let progs: Vec<Program> = ["Command Prompt", "Developer PowerShell for VS 2022", "Git CMD", "PowerShell 7 (x64)", "Terminal", "Windows PowerShell"]
+            .iter()
+            .map(|n| Program { name: n.to_string(), lname: n.to_lowercase(), target: String::new(), extra: false })
+            .collect();
+        let find = |q: &str| search(&progs, q).into_iter().map(|i| progs[i].name.as_str()).collect::<Vec<_>>();
+        assert_eq!(find("cmd"), ["Command Prompt", "Git CMD"]);
+        assert_eq!(find("CM")[1], "Command Prompt");
+        assert_eq!(find("powershell")[..2], ["Windows PowerShell", "PowerShell 7 (x64)"]);
+        assert_eq!(find("power shell")[0], "Windows PowerShell");
+        assert_eq!(find("wt"), ["Terminal"]);
+    }
 }

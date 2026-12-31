@@ -330,7 +330,8 @@ pub enum Cmd {
     Launch(String, String),
     TaskClick(isize),
     TaskMenu(isize, i32, i32),
-    ShellMenu(i32, i32),
+    /// (the last: from the Start button, with the system tools)
+    ShellMenu(i32, i32, bool),
     ToggleLauncher,
     /// Pick a Start menu picture with a file dialog, then reopen Start.
     ChooseAvatar,
@@ -961,7 +962,7 @@ fn run_cmd(c: Cmd) {
             with_app(|a| a.refresh_tasks());
         }
         Cmd::TaskMenu(h, x, y) => task_menu(h, x, y),
-        Cmd::ShellMenu(x, y) => shell_menu(x, y),
+        Cmd::ShellMenu(x, y, start) => shell_menu(x, y, start),
         Cmd::ToggleLauncher => {
             let Some((vis, recently, bounce, moved)) = with_app(|a| {
                 let bounce = a.last_toggle.elapsed().as_millis() < 350;
@@ -1853,7 +1854,14 @@ fn pin_menu(p: usize, x: i32, y: i32, owner: HWND, bar: bool) {
     };
     // Classic's Start lists pins top to bottom; elsewhere they go left to right
     let (earlier, later) = if list && !bar { ("Move up", "Move down") } else { ("Move left", "Move right") };
-    let mut items: Vec<(u32, &str)> = vec![(1, if wins.is_empty() { "Open" } else { "Open another" }), (0, "")];
+    let mut items: Vec<(u32, &str)> = vec![(1, if wins.is_empty() { "Open" } else { "Open another" })];
+    // desktop programs only: Store apps have no administrator mode of their own
+    let target = with_app(|a| a.programs.get(p).map(|q| q.target.clone())).flatten().unwrap_or_default();
+    let lt = target.to_lowercase();
+    if lt.ends_with(".lnk") || lt.ends_with(".exe") && !lt.starts_with("shell:") {
+        items.push((12, "Run as administrator"));
+    }
+    items.push((0, ""));
     items.push(if start_pos.is_some() { (2, "Unpin from Start") } else { (5, "Pin to Start") });
     items.push(if bar_pos.is_some() { (8, "Unpin from taskbar") } else { (9, "Pin to taskbar") });
     let (pos, n) = if bar { (bar_pos, n_bar) } else { (start_pos, n_start) };
@@ -1881,6 +1889,11 @@ fn pin_menu(p: usize, x: i32, y: i32, owner: HWND, bar: bool) {
         for c in cmds {
             run_cmd(c);
         }
+        return;
+    }
+    if r == 12 {
+        run_cmd(Cmd::HideLauncher);
+        programs::run(&target, true);
         return;
     }
     if r == 11 {
@@ -2068,10 +2081,40 @@ fn wall_menu(s: &Settings) -> Vec<(u32, String, bool)> {
     v
 }
 
-fn shell_menu(x: i32, y: i32) {
+/// System tools on the Start button's menu: (menu id, text, program, as administrator).
+const START_TOOLS: [(u32, &str, &str, bool); 7] = [
+    (301, "Terminal", "wt.exe", false),
+    (302, "Terminal (Admin)", "wt.exe", true),
+    (303, "Command Prompt", "cmd.exe", false),
+    (304, "Command Prompt (Admin)", "cmd.exe", true),
+    (305, "Windows PowerShell", "powershell.exe", false),
+    (306, "Windows PowerShell (Admin)", "powershell.exe", true),
+    (307, "Task Manager", "taskmgr.exe", false),
+];
+
+/// Windows Terminal is a Store app, and may not be installed.
+fn has_terminal() -> bool {
+    programs::known_folder(&FOLDERID_LocalAppData).is_some_and(|d| d.join("Microsoft\\WindowsApps\\wt.exe").symlink_metadata().is_ok())
+}
+
+fn shell_menu(x: i32, y: i32, start: bool) {
     let (classic, custom) =
         with_app(|a| (a.settings.theme == ThemeKind::Classic, a.settings.start_logo.is_some())).unwrap_or((false, false));
-    let mut items: Vec<(u32, &str)> = SHELL_ITEMS.to_vec();
+    let mut items: Vec<(u32, &str)> = vec![];
+    if start {
+        let wt = has_terminal();
+        for (id, text, exe, _) in START_TOOLS {
+            if exe == "wt.exe" && !wt {
+                continue;
+            }
+            if matches!(id, 303 | 305 | 307) && !items.is_empty() {
+                items.push((0, ""));
+            }
+            items.push((id, text));
+        }
+        items.push((0, ""));
+    }
+    items.extend(SHELL_ITEMS);
     if classic {
         items.push((0, ""));
         items.push((6, "Choose start button logo…"));
@@ -2084,6 +2127,11 @@ fn shell_menu(x: i32, y: i32) {
 
 fn shell_action(id: u32) {
     match id {
+        301..=307 => {
+            if let Some(t) = START_TOOLS.iter().find(|t| t.0 == id) {
+                programs::run(t.2, t.3);
+            }
+        }
         1 => run_cmd(Cmd::ShowSettings),
         2 => {
             with_app(|a| a.desk_items = programs::desktop_items(a.settings.desk_sort));
@@ -2723,7 +2771,7 @@ impl App {
             match hit {
                 Hit::Task(h) => cmds.push(Cmd::TaskMenu(h, sx, sy)),
                 Hit::Tray(id) => cmds.push(Cmd::TrayEvent(id, tray::Ev::RClick, sx, sy)),
-                Hit::Start | Hit::Background | Hit::SettingsBtn => cmds.push(Cmd::ShellMenu(sx, sy)),
+                Hit::Start | Hit::Background | Hit::SettingsBtn => cmds.push(Cmd::ShellMenu(sx, sy, hit == Hit::Start)),
                 _ => {}
             }
             return cmds;
